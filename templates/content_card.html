@@ -149,7 +149,8 @@
     }
     .stats {
       display: grid;
-      grid-template-columns: repeat(6, minmax(0, 1fr));
+      /* 不同内容类型的统计项数量不同（直播 1 项、动态 4 项…），写死列数会留白或溢出。 */
+      grid-template-columns: repeat({{ stats | length or 1 }}, minmax(0, 1fr));
       gap: 1px;
       margin-top: 30px;
       overflow: hidden;

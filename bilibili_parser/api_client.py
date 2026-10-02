@@ -9,7 +9,7 @@ import re
 from dataclasses import dataclass, replace
 from io import BytesIO
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urljoin, urlparse, urlsplit, urlunsplit
 
 import aiohttp
@@ -22,6 +22,7 @@ from .models import (
     BangumiInfo,
     CommentReply,
     DynamicInfo,
+    FavListInfo,
     FeaturedComment,
     LiveInfo,
     UserInfo,
@@ -30,6 +31,7 @@ from .models import (
     audio_from_api_data,
     bangumi_from_api_data,
     dynamic_from_page_state,
+    favlist_from_api_data,
     live_from_api_data,
     user_from_card_data,
     video_from_view_data,
@@ -49,7 +51,7 @@ logger = logging.getLogger(__name__)
 
 # 引用类型全集：短链重定向后可能落在任何一种内容上，都必须接受。
 _TYPED_KINDS = frozenset(
-    {"bvid", "aid", "auid", "article", "live", "dynamic", "ep", "ss", "user"}
+    {"bvid", "aid", "auid", "article", "live", "dynamic", "ep", "ss", "user", "favlist"}
 )
 
 
@@ -82,6 +84,8 @@ class ResolvedVideo:
             return f"ss{self.value}"
         if self.kind == "user":
             return f"uid{self.value}"
+        if self.kind == "favlist":
+            return f"fav{self.value}"
         return self.value
 
 
@@ -417,6 +421,25 @@ class BilibiliApiClient:
         except ValueError as exc:
             raise BilibiliApiError(str(exc)) from exc
 
+    async def fetch_favlist_info(self, resolved: ResolvedVideo) -> FavListInfo:
+        """Fetch a favourite folder (收藏夹) summary and its first page items."""
+        if resolved.kind != "favlist":
+            raise BilibiliApiError(
+                f"内部错误：fetch_favlist_info 期望 favlist 类型，实际为 {resolved.kind}"
+            )
+        try:
+            media_id = int(resolved.value.split(":")[-1])
+        except (ValueError, TypeError) as exc:
+            raise BilibiliApiError(f"收藏夹编号格式无效：{resolved.value}") from exc
+        payload = await self._get_api_json(
+            "/x/v3/fav/resource/list",
+            {"media_id": media_id, "pn": 1, "ps": 20, "platform": "web"},
+        )
+        try:
+            return favlist_from_api_data(payload, media_id=media_id)
+        except ValueError as exc:
+            raise BilibiliApiError(str(exc)) from exc
+
     async def fetch_audio_play_url(self, au_id: int, *, quality: int = 1) -> str:
         """Resolve one trusted audio stream URL for an AU id (no login required)."""
         payload = await self._get_json_url(
@@ -742,11 +765,14 @@ class BilibiliApiClient:
         max_bytes: int,
         timeout_seconds: int,
         cancel_event: asyncio.Event | None = None,
+        on_progress: Callable[[int, int], None] | None = None,
     ) -> str:
         """Stream one trusted temporary media URL to a local file.
 
         Returns the response Content-Type so callers can pick a file
         extension. Video and audio downloads share this implementation.
+        ``on_progress`` receives (received_bytes, total_bytes) where
+        total_bytes is 0 when the server does not report Content-Length.
         """
         if max_bytes <= 0 or not is_allowed_media_url(url):
             raise BilibiliApiError("媒体直链无效或不受信任")
@@ -809,6 +835,11 @@ class BilibiliApiClient:
                         if received > max_bytes:
                             raise BilibiliApiError("媒体文件超过后台设定的大小上限")
                         output.write(chunk)
+                        if on_progress is not None:
+                            try:
+                                on_progress(received, declared_size)
+                            except Exception:
+                                logger.debug("媒体下载进度回调失败", exc_info=True)
                 if received <= 0:
                     raise BilibiliApiError("媒体文件为空")
                 return content_type or ""
@@ -822,6 +853,7 @@ class BilibiliApiClient:
         max_bytes: int,
         timeout_seconds: int,
         cancel_event: asyncio.Event | None = None,
+        on_progress: Callable[[int, int], None] | None = None,
     ) -> None:
         """Backward-compatible wrapper around download_media for video URLs."""
         await self.download_media(
@@ -830,6 +862,7 @@ class BilibiliApiClient:
             max_bytes=max_bytes,
             timeout_seconds=timeout_seconds,
             cancel_event=cancel_event,
+            on_progress=on_progress,
         )
 
     async def _get_api_json(
@@ -983,6 +1016,12 @@ class BilibiliApiClient:
             if isinstance(member, dict)
             else ""
         )
+        reply_control = payload.get("reply_control")
+        location = (
+            str(reply_control.get("location") or "").strip()
+            if isinstance(reply_control, dict)
+            else ""
+        )
         replies = payload.get("replies")
         parsed_replies: list[CommentReply] = []
         if isinstance(replies, list) and reply_limit > 0:
@@ -1005,6 +1044,7 @@ class BilibiliApiClient:
             content=message,
             like_count=cls._as_int(payload.get("like")),
             replies=parsed_replies,
+            location=location,
         )
 
     @classmethod
@@ -1030,9 +1070,16 @@ class BilibiliApiClient:
             if isinstance(member, dict)
             else ""
         )
+        reply_control = payload.get("reply_control")
+        location = (
+            str(reply_control.get("location") or "").strip()
+            if isinstance(reply_control, dict)
+            else ""
+        )
         return CommentReply(
             author_name=author_name or "B站用户",
             author_face_url=author_face_url,
             content=message,
             like_count=cls._as_int(payload.get("like")),
+            location=location,
         )

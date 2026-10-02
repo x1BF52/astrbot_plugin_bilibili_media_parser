@@ -11,6 +11,7 @@ from .models import (
     AudioInfo,
     BangumiInfo,
     DynamicInfo,
+    FavListInfo,
     LiveInfo,
     UserInfo,
     VideoInfo,
@@ -91,6 +92,7 @@ def build_card_context(
                 "avatar_src": _escape(comment_avatar_srcs.get(reply.author_face_url, "")),
                 "content": _escape(_truncate(reply.content, 180)),
                 "like_count": format_count(reply.like_count),
+                "location": _escape(reply.location),
             }
             for reply in comment.replies
         ]
@@ -103,9 +105,22 @@ def build_card_context(
                 ),
                 "content": _escape(_truncate(comment.content, 320)),
                 "like_count": format_count(comment.like_count),
+                "location": _escape(comment.location),
                 "replies": replies,
             }
         )
+    # 合集（ugc_season）：列出合集内的视频，过长只显示前若干条。
+    collection_limit = 20
+    collection_parts = [
+        {
+            "index": str(part.index),
+            "title": _escape(_truncate(part.title, 46) or "（未命名）"),
+            "bvid": _escape(part.bvid),
+            "duration": format_duration(part.duration),
+        }
+        for part in video.collection_parts[:collection_limit]
+    ]
+    collection_more = max(len(video.collection_parts) - len(collection_parts), 0)
     return {
         "title": _escape(video.title),
         "description": _escape(description),
@@ -126,6 +141,9 @@ def build_card_context(
         "featured_comments": comment_contexts,
         "parts": parts,
         "parts_more": str(parts_more),
+        "collection_title": _escape(video.collection_title),
+        "collection_parts": collection_parts,
+        "collection_more": str(collection_more),
         "stats": [
             {"label": "播放", "value": format_count(stats.view)},
             {"label": "弹幕", "value": format_count(stats.danmaku)},
@@ -287,6 +305,7 @@ def build_article_card_context(
     cover_src: str = "",
     avatar_src: str = "",
     qr_src: str = "",
+    has_cover: bool = True,
 ) -> dict[str, Any]:
     published = (
         datetime.fromtimestamp(article.publish_at).strftime("%Y-%m-%d %H:%M")
@@ -323,6 +342,7 @@ def build_article_card_context(
         qr_src=qr_src,
         ai_summary=article.ai_summary,
         summary_source=article.summary_source,
+        has_cover=has_cover,
     )
 
 
@@ -332,6 +352,7 @@ def build_bangumi_card_context(
     cover_src: str = "",
     avatar_src: str = "",
     qr_src: str = "",
+    has_cover: bool = True,
 ) -> dict[str, Any]:
     meta_items: list[tuple[str, str]] = [
         ("地区", " / ".join(bangumi.area_names) or "未知"),
@@ -368,6 +389,9 @@ def build_bangumi_card_context(
         canonical_url=bangumi.canonical_url,
         qr_src=qr_src,
         extra_sections=extra_sections,
+        ai_summary=bangumi.ai_summary,
+        summary_source=bangumi.summary_source,
+        has_cover=has_cover,
     )
 
 
@@ -377,6 +401,7 @@ def build_live_card_context(
     cover_src: str = "",
     avatar_src: str = "",
     qr_src: str = "",
+    has_cover: bool = True,
 ) -> dict[str, Any]:
     status_label = {0: "未开播", 1: "直播中", 2: "轮播中"}.get(
         live.live_status, "未知"
@@ -403,6 +428,7 @@ def build_live_card_context(
         content_id=f"live{live.room_id}",
         canonical_url=live.canonical_url,
         qr_src=qr_src,
+        has_cover=has_cover,
     )
 
 
@@ -413,6 +439,7 @@ def build_dynamic_card_context(
     avatar_src: str = "",
     qr_src: str = "",
     gallery_srcs: list[str] | None = None,
+    has_cover: bool = True,
 ) -> dict[str, Any]:
     published = (
         datetime.fromtimestamp(dynamic.publish_at).strftime("%Y-%m-%d %H:%M")
@@ -420,6 +447,12 @@ def build_dynamic_card_context(
         else "未知时间"
     )
     content = _truncate(dynamic.content, 700) or "这条动态没有文字内容。"
+    extra_sections: list[tuple[str, str]] = []
+    if dynamic.forward_content:
+        forward_author = dynamic.forward_author or "被转发作者"
+        extra_sections.append(
+            (f"转发原文 · {forward_author}", _truncate(dynamic.forward_content, 520))
+        )
     return _content_card_context(
         brand_sub="B站动态解析",
         content_type="动态",
@@ -444,6 +477,8 @@ def build_dynamic_card_context(
         ai_summary=dynamic.ai_summary,
         summary_source=dynamic.summary_source,
         gallery_srcs=gallery_srcs,
+        extra_sections=extra_sections,
+        has_cover=has_cover,
     )
 
 
@@ -486,12 +521,19 @@ def build_dynamic_text_fallback(dynamic: DynamicInfo) -> str:
     lines = [
         f"【B站动态】{dynamic.author_name}",
         _truncate(dynamic.content, 500) or "这条动态没有文字内容。",
-        (
-            f"点赞 {format_count(dynamic.like_count)}  "
-            f"评论 {format_count(dynamic.comment_count)}  "
-            f"转发 {format_count(dynamic.forward_count)}"
-        ),
     ]
+    if dynamic.forward_content:
+        lines.extend(
+            [
+                f"转发原文 · {dynamic.forward_author or '被转发作者'}：",
+                _truncate(dynamic.forward_content, 360),
+            ]
+        )
+    lines.append(
+        f"点赞 {format_count(dynamic.like_count)}  "
+        f"评论 {format_count(dynamic.comment_count)}  "
+        f"转发 {format_count(dynamic.forward_count)}"
+    )
     if dynamic.ai_summary:
         lines.extend(
             [
@@ -499,6 +541,62 @@ def build_dynamic_text_fallback(dynamic: DynamicInfo) -> str:
                 _truncate(dynamic.ai_summary, 700),
             ]
         )
+    return "\n".join(lines)
+
+
+def build_favlist_card_context(
+    favlist: FavListInfo,
+    *,
+    cover_src: str = "",
+    avatar_src: str = "",
+    qr_src: str = "",
+    has_cover: bool = True,
+) -> dict[str, Any]:
+    item_limit = 20
+    shown = favlist.items[:item_limit]
+    lines = [
+        f"{index}. {_truncate(item.title, 40) or '（未命名）'}"
+        + (f" —— {_truncate(item.author, 20)}" if item.author else "")
+        for index, item in enumerate(shown, start=1)
+    ]
+    extra_sections: list[tuple[str, str]] = []
+    if lines:
+        extra_sections.append(("收藏内容", "\n".join(lines)))
+    more = max(len(favlist.items) - len(shown), 0)
+    if more:
+        extra_sections.append(("提示", f"本页仅展示前 {len(shown)} 个，共 {favlist.media_count} 个内容。"))
+    return _content_card_context(
+        brand_sub="B站收藏夹解析",
+        content_type="收藏夹",
+        title=favlist.title,
+        author_name=favlist.owner_name,
+        author_meta=f"UID {favlist.owner_mid}",
+        avatar_src=avatar_src,
+        meta_items=[("内容数", f"{favlist.media_count} 个")],
+        cover_src=cover_src,
+        body_title="收藏夹简介",
+        body_text=_truncate(favlist.description, 520) or "这个收藏夹还没有简介。",
+        tags=[],
+        stats=[("收藏", favlist.media_count)],
+        content_id=favlist.canonical_id,
+        canonical_url=favlist.canonical_url,
+        qr_src=qr_src,
+        extra_sections=extra_sections,
+        has_cover=has_cover,
+    )
+
+
+def build_favlist_text_fallback(favlist: FavListInfo) -> str:
+    lines = [
+        f"【B站收藏夹】{favlist.title}",
+        f"UP主：{favlist.owner_name}  |  内容数：{favlist.media_count}",
+    ]
+    for index, item in enumerate(favlist.items[:20], start=1):
+        author = f" —— {item.author}" if item.author else ""
+        lines.append(f"{index}. {item.title}{author}")
+    if favlist.description:
+        lines.extend(["简介：", _truncate(favlist.description, 240)])
+    lines.append(favlist.canonical_url)
     return "\n".join(lines)
 
 
@@ -519,6 +617,13 @@ def build_bangumi_text_fallback(bangumi: BangumiInfo) -> str:
     )
     if bangumi.evaluate:
         lines.extend(["简介：", _truncate(bangumi.evaluate, 360)])
+    if bangumi.ai_summary:
+        lines.extend(
+            [
+                f"AI概要（{bangumi.summary_source}）：",
+                _truncate(bangumi.ai_summary, 700),
+            ]
+        )
     lines.append(bangumi.canonical_url)
     return "\n".join(lines)
 

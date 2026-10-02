@@ -12,6 +12,43 @@ MAX_PER_UMO = 10
 MAX_TOTAL = 50
 MAX_UMOS_PER_ROOM = 20
 
+# 内置提醒文案；占位符 {room_id}/{title}/{up_name}/{url} 可被后台自定义文案覆盖。
+DEFAULT_LIVE_START_TEMPLATE = (
+    "你订阅的直播间开播啦！\n房间号：{room_id}\n标题：{title}\n{url}"
+)
+DEFAULT_LIVE_END_TEMPLATE = (
+    "你订阅的直播间已下播。\n房间号：{room_id}\n标题：{title}\n{url}"
+)
+
+
+def render_live_notice(
+    template: str,
+    *,
+    default: str,
+    room_id: int,
+    title: str = "",
+    up_name: str = "",
+    url: str = "",
+) -> str:
+    """Render one live-notice body from an optional user template.
+
+    Empty templates and templates with unknown placeholders fall back to the
+    built-in default, so a typo in the config never swallows the notification.
+    """
+    fields = {
+        "room_id": room_id,
+        "title": title or "",
+        "up_name": up_name or "",
+        "url": url,
+    }
+    text = str(template or "").strip()
+    if text:
+        try:
+            return text.format(**fields)
+        except (KeyError, IndexError, ValueError):
+            pass
+    return default.format(**fields)
+
 
 class LiveSubscriptionStore:
     """Track which conversations want notifications for which live rooms."""

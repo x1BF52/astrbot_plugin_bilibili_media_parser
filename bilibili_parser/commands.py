@@ -80,6 +80,10 @@ def live_room_id_from_target(target: str) -> int | None:
             return int(reference.value)
         except ValueError:
             return None
+    # 允许“21452505 顺便看看”这类带尾随文字的输入：只取第一个词再试一次。
+    head = text.split()[0] if text.split() else ""
+    if head and head != text:
+        return live_room_id_from_target(head)
     return None
 
 
@@ -107,7 +111,11 @@ def parse_live_query_command(
 def parse_live_monitor_command(
     message: str, keyword: str
 ) -> tuple[str, int | None] | None:
-    """Parse "开播提醒 订阅/取消/列表/取消全部" style commands."""
+    """Parse "开播提醒 订阅/取消/列表/取消全部" style commands.
+
+    只认命令关键词加已知子命令；其余以关键词开头的普通句子返回 None，
+    避免“开播提醒我一下”这类闲聊被误当成命令拦截。
+    """
     if not keyword:
         return None
     value = str(message or "").strip()
@@ -120,15 +128,14 @@ def parse_live_monitor_command(
         return "list", None
     if rest in {"取消全部", "全部取消", "清空"}:
         return "clear", None
+    # 明确写了子命令但目标解析失败时给出帮助，便于用户改正。
     if rest.startswith("订阅"):
         room_id = live_room_id_from_target(rest[2:].strip())
-        if room_id is not None:
-            return "subscribe", room_id
+        return ("subscribe", room_id) if room_id is not None else ("help", None)
     if rest.startswith("取消"):
         room_id = live_room_id_from_target(rest[2:].strip())
-        if room_id is not None:
-            return "unsubscribe", room_id
-    return "help", None
+        return ("unsubscribe", room_id) if room_id is not None else ("help", None)
+    return None
 
 
 def parse_summary_command(message: str, keyword: str) -> str | None:

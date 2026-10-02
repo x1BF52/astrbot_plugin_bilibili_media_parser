@@ -6,6 +6,7 @@ from bilibili_parser.models import (
     audio_from_api_data,
     bangumi_from_api_data,
     dynamic_from_page_state,
+    favlist_from_api_data,
     live_from_api_data,
     video_from_view_data,
 )
@@ -15,6 +16,8 @@ from bilibili_parser.renderer import (
     build_bangumi_text_fallback,
     build_card_context,
     build_dynamic_card_context,
+    build_favlist_card_context,
+    build_favlist_text_fallback,
     format_count,
 )
 
@@ -476,6 +479,200 @@ class ModelsAndRendererTests(unittest.TestCase):
         self.assertEqual(comment["replies"][0]["author_name"], "回复者 &lt;B&gt;")
         self.assertEqual(comment["replies"][0]["content"], "回复 &lt;script&gt;")
         self.assertEqual(comment["replies"][0]["avatar_src"], "data:image/png;base64,reply")
+
+    def test_comment_location_is_included_in_card_context(self):
+        video = video_from_view_data(VIEW_DATA)
+        video.featured_comments = [
+            FeaturedComment(
+                author_name="评论者",
+                author_face_url="",
+                content="内容",
+                like_count=1,
+                location="IP属地：上海",
+                replies=[
+                    CommentReply(
+                        author_name="回复者",
+                        author_face_url="",
+                        content="回复",
+                        location="IP属地：北京",
+                    )
+                ],
+            )
+        ]
+        context = build_card_context(video)
+        comment = context["featured_comments"][0]
+        self.assertEqual(comment["location"], "IP属地：上海")
+        self.assertEqual(comment["replies"][0]["location"], "IP属地：北京")
+
+    def test_video_card_context_includes_collection_parts(self):
+        data = {
+            **VIEW_DATA,
+            "ugc_season": {
+                "title": "我的合集",
+                "sections": [
+                    {
+                        "episodes": [
+                            {"title": "第1集", "bvid": "BV1", "arc": {"duration": 65}},
+                            {"title": "第2集", "bvid": "BV2", "arc": {"duration": 70}},
+                        ]
+                    }
+                ],
+            },
+        }
+        video = video_from_view_data(data)
+        self.assertEqual(video.collection_title, "我的合集")
+        self.assertEqual([part.index for part in video.collection_parts], [1, 2])
+        self.assertEqual(video.collection_parts[1].bvid, "BV2")
+
+        context = build_card_context(video)
+        self.assertEqual(context["collection_title"], "我的合集")
+        self.assertEqual(context["collection_more"], "0")
+        self.assertEqual(
+            [part["title"] for part in context["collection_parts"]],
+            ["第1集", "第2集"],
+        )
+
+    def test_favlist_maps_api_payload_and_card_context(self):
+        payload = {
+            "media": {
+                "id": 123456,
+                "title": "收藏夹标题",
+                "cover": "https://i0.hdslb.com/bfs/fav/cover.jpg",
+                "intro": "收藏夹简介",
+                "media_count": 5,
+                "upper": {"mid": 13157457, "name": "收藏夹主人"},
+            },
+            "medias": [
+                {
+                    "title": "视频一",
+                    "bvid": "BV1",
+                    "duration": 100,
+                    "upper": {"name": "作者一"},
+                    "cnt_info": {"play": 10},
+                }
+            ],
+        }
+        favlist = favlist_from_api_data(payload, media_id=123456)
+        self.assertEqual(favlist.title, "收藏夹标题")
+        self.assertEqual(favlist.owner_name, "收藏夹主人")
+        self.assertEqual(favlist.media_count, 5)
+        self.assertEqual(favlist.items[0].author, "作者一")
+        self.assertEqual(favlist.canonical_id, "fav123456")
+        self.assertIn("favlist?fid=123456", favlist.canonical_url)
+
+        context = build_favlist_card_context(favlist)
+        self.assertEqual(context["content_id"], "fav123456")
+        self.assertEqual(context["title"], "收藏夹标题")
+        text = build_favlist_text_fallback(favlist)
+        self.assertIn("收藏夹标题", text)
+        self.assertIn("视频一", text)
+
+    def test_dynamic_forward_original_is_parsed(self):
+        state = {
+            "id": "111",
+            "detail": {
+                "modules": [
+                    {
+                        "module_type": "MODULE_TYPE_AUTHOR",
+                        "module_author": {
+                            "name": "转发者",
+                            "mid": 1,
+                            "pub_ts": 1700000000,
+                        },
+                    },
+                    {
+                        "module_type": "MODULE_TYPE_CONTENT",
+                        "module_content": {
+                            "paragraphs": [
+                                {
+                                    "text": {
+                                        "nodes": [
+                                            {
+                                                "type": "TEXT_NODE_TYPE_WORD",
+                                                "word": {"words": "转发评论"},
+                                            }
+                                        ]
+                                    }
+                                }
+                            ]
+                        },
+                    },
+                    {
+                        "module_type": "MODULE_TYPE_FORWARD",
+                        "module_forward": {
+                            "orig": {
+                                "modules": [
+                                    {
+                                        "module_type": "MODULE_TYPE_AUTHOR",
+                                        "module_author": {"name": "原作者"},
+                                    },
+                                    {
+                                        "module_type": "MODULE_TYPE_CONTENT",
+                                        "module_content": {
+                                            "paragraphs": [
+                                                {
+                                                    "text": {
+                                                        "nodes": [
+                                                            {
+                                                                "type": "TEXT_NODE_TYPE_WORD",
+                                                                "word": {"words": "原文内容"},
+                                                            }
+                                                        ]
+                                                    }
+                                                }
+                                            ]
+                                        },
+                                    },
+                                    {
+                                        "module_type": "MODULE_TYPE_TOP",
+                                        "module_top": {
+                                            "display": {
+                                                "album": {
+                                                    "pics": [
+                                                        {
+                                                            "url": "https://i0.hdslb.com/bfs/new_dyn/orig0.jpg"
+                                                        }
+                                                    ]
+                                                }
+                                            }
+                                        },
+                                    },
+                                ]
+                            }
+                        },
+                    },
+                ]
+            },
+        }
+        dynamic = dynamic_from_page_state(state)
+        self.assertEqual(dynamic.forward_author, "原作者")
+        self.assertEqual(dynamic.forward_content, "原文内容")
+        self.assertEqual(
+            dynamic.forward_images, ["https://i0.hdslb.com/bfs/new_dyn/orig0.jpg"]
+        )
+        # 转发动态自身没有图片时，封面回退到被转发原文的第一张图。
+        self.assertEqual(dynamic.cover_url, dynamic.forward_images[0])
+
+        context = build_dynamic_card_context(dynamic)
+        sections = {item["title"]: item["text"] for item in context["extra_sections"]}
+        self.assertIn("转发原文 · 原作者", sections)
+        self.assertIn("原文内容", sections["转发原文 · 原作者"])
+
+    def test_bangumi_card_context_includes_ai_summary(self):
+        bangumi = bangumi_from_api_data(
+            {
+                "season_id": 42202,
+                "title": "测试番剧",
+                "evaluate": "简介内容",
+                "total": 12,
+            },
+            ep_id=836366,
+        )
+        bangumi.ai_summary = "模型生成的番剧概要"
+        bangumi.summary_source = "番剧简介"
+        context = build_bangumi_card_context(bangumi)
+        self.assertEqual(context["ai_summary"], "模型生成的番剧概要")
+        self.assertEqual(context["summary_source"], "番剧简介")
 
 
 if __name__ == "__main__":

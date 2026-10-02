@@ -43,6 +43,7 @@ class CommentReply:
     author_face_url: str
     content: str
     like_count: int = 0
+    location: str = ""
 
 
 @dataclass(slots=True)
@@ -52,6 +53,7 @@ class FeaturedComment:
     content: str
     like_count: int = 0
     replies: list[CommentReply] = field(default_factory=list)
+    location: str = ""
 
 
 @dataclass(slots=True)
@@ -59,6 +61,14 @@ class VideoPage:
     index: int
     cid: int
     title: str
+    duration: int
+
+
+@dataclass(slots=True)
+class CollectionPart:
+    index: int
+    title: str
+    bvid: str
     duration: int
 
 
@@ -259,6 +269,8 @@ class BangumiInfo:
     favorite: int = 0
     reply: int = 0
     coin: int = 0
+    ai_summary: str = ""
+    summary_source: str = ""
 
     @property
     def canonical_url(self) -> str:
@@ -364,6 +376,9 @@ class DynamicInfo:
     ai_summary: str = ""
     summary_source: str = ""
     cover_url: str = ""
+    forward_author: str = ""
+    forward_content: str = ""
+    forward_images: list[str] = field(default_factory=list)
 
     @property
     def canonical_url(self) -> str:
@@ -395,6 +410,9 @@ def dynamic_from_page_state(state: dict[str, Any]) -> DynamicInfo:
     comment_count = 0
     forward_count = 0
     favorite_count = 0
+    forward_author = ""
+    forward_content = ""
+    forward_images: list[str] = []
     for module in modules:
         if not isinstance(module, dict):
             continue
@@ -430,6 +448,21 @@ def dynamic_from_page_state(state: dict[str, Any]) -> DynamicInfo:
                             for pic in pics
                             if isinstance(pic, dict) and pic.get("url")
                         ]
+        elif module_type == "MODULE_TYPE_FORWARD":
+            forward_module = module.get("module_forward")
+            if isinstance(forward_module, dict):
+                original = forward_module.get("orig") or forward_module.get("forward")
+                if isinstance(original, dict):
+                    forward_author, forward_content, forward_images = (
+                        _dynamic_detail_summary(original)
+                    )
+    # 部分动态把被转发的原文直接放在 detail.orig，作为兜底再取一次。
+    if not forward_content:
+        original = detail.get("orig")
+        if isinstance(original, dict):
+            forward_author, forward_content, forward_images = _dynamic_detail_summary(
+                original
+            )
     return DynamicInfo(
         dyn_id=dyn_id,
         author_name=author_name or "B站用户",
@@ -442,8 +475,49 @@ def dynamic_from_page_state(state: dict[str, Any]) -> DynamicInfo:
         comment_count=comment_count,
         forward_count=forward_count,
         favorite_count=favorite_count,
-        cover_url=images[0] if images else "",
+        cover_url=(
+            images[0]
+            if images
+            else (forward_images[0] if forward_images else "")
+        ),
+        forward_author=forward_author,
+        forward_content=forward_content,
+        forward_images=forward_images,
     )
+
+
+def _dynamic_detail_summary(detail: dict[str, Any]) -> tuple[str, str, list[str]]:
+    """Extract (author, content, images) from a forwarded original detail."""
+    modules = detail.get("modules") if isinstance(detail.get("modules"), list) else []
+    author = ""
+    content = ""
+    images: list[str] = []
+    for module in modules:
+        if not isinstance(module, dict):
+            continue
+        module_type = module.get("module_type")
+        if module_type == "MODULE_TYPE_AUTHOR":
+            author_module = module.get("module_author")
+            if isinstance(author_module, dict):
+                author = _as_str(author_module.get("name"))
+        elif module_type == "MODULE_TYPE_CONTENT":
+            content_module = module.get("module_content")
+            if isinstance(content_module, dict) and not content:
+                content = _dynamic_content_text(content_module)
+        elif module_type == "MODULE_TYPE_TOP":
+            top = module.get("module_top")
+            if isinstance(top, dict):
+                display = top.get("display")
+                if isinstance(display, dict):
+                    album = display.get("album")
+                    if isinstance(album, dict):
+                        pics = album.get("pics") if isinstance(album.get("pics"), list) else []
+                        images = [
+                            _as_str(pic.get("url"))
+                            for pic in pics
+                            if isinstance(pic, dict) and pic.get("url")
+                        ]
+    return author, content, images
 
 
 def _dynamic_content_text(content_module: dict[str, Any]) -> str:
@@ -503,6 +577,8 @@ class VideoInfo:
     featured_comments: list[FeaturedComment] = field(default_factory=list)
     summary: str = ""
     summary_source: str = ""
+    collection_title: str = ""
+    collection_parts: list[CollectionPart] = field(default_factory=list)
 
     @property
     def canonical_url(self) -> str:
@@ -545,6 +621,7 @@ def video_from_view_data(data: dict[str, Any]) -> VideoInfo:
         for index, page in enumerate(pages, start=1)
         if isinstance(page, dict)
     ]
+    collection_title, collection_parts = _parse_ugc_season(data.get("ugc_season"))
     return VideoInfo(
         aid=aid,
         bvid=bvid,
@@ -569,7 +646,35 @@ def video_from_view_data(data: dict[str, Any]) -> VideoInfo:
             share=_as_int(stat.get("share")),
             like=_as_int(stat.get("like")),
         ),
+        collection_title=collection_title,
+        collection_parts=collection_parts,
     )
+
+
+def _parse_ugc_season(value: Any) -> tuple[str, list[CollectionPart]]:
+    """Flatten the ugc_season (合集) payload into an ordered part list."""
+    if not isinstance(value, dict):
+        return "", []
+    title = _as_str(value.get("title"))
+    sections = value.get("sections") if isinstance(value.get("sections"), list) else []
+    parts: list[CollectionPart] = []
+    for section in sections:
+        if not isinstance(section, dict):
+            continue
+        episodes = section.get("episodes") if isinstance(section.get("episodes"), list) else []
+        for episode in episodes:
+            if not isinstance(episode, dict):
+                continue
+            arc = episode.get("arc") if isinstance(episode.get("arc"), dict) else {}
+            parts.append(
+                CollectionPart(
+                    index=len(parts) + 1,
+                    title=_as_str(episode.get("title")),
+                    bvid=_as_str(episode.get("bvid")),
+                    duration=_as_int(arc.get("duration")),
+                )
+            )
+    return title, parts
 
 
 @dataclass(slots=True)
@@ -626,4 +731,75 @@ def user_from_card_data(data: dict[str, Any], *, mid: int = 0) -> UserInfo:
         like_num=_as_int(data.get("like_num")),
         current_level=_as_int(level_info.get("current_level")),
         official_title=official_title,
+    )
+
+
+@dataclass(slots=True)
+class FavListItem:
+    title: str
+    author: str
+    bvid: str
+    duration: int
+    play: int = 0
+
+
+@dataclass(slots=True)
+class FavListInfo:
+    media_id: int
+    title: str
+    owner_name: str
+    owner_mid: int
+    cover_url: str
+    description: str
+    media_count: int
+    items: list[FavListItem] = field(default_factory=list)
+
+    @property
+    def canonical_url(self) -> str:
+        return (
+            f"https://space.bilibili.com/{self.owner_mid}/favlist?fid={self.media_id}"
+        )
+
+    @property
+    def canonical_id(self) -> str:
+        return f"fav{self.media_id}"
+
+
+def favlist_from_api_data(data: dict[str, Any], *, media_id: int = 0) -> FavListInfo:
+    """Convert the /x/v3/fav/resource/list payload into a FavListInfo."""
+    if not isinstance(data, dict):
+        raise ValueError("收藏夹数据格式无效")
+
+    media = data.get("media") if isinstance(data.get("media"), dict) else {}
+    resolved_id = _as_int(media.get("id")) or media_id
+    title = _as_str(media.get("title"))
+    if not resolved_id or not title:
+        raise ValueError("收藏夹数据缺少 id 或标题")
+
+    upper = media.get("upper") if isinstance(media.get("upper"), dict) else {}
+    medias = data.get("medias") if isinstance(data.get("medias"), list) else []
+    items: list[FavListItem] = []
+    for entry in medias:
+        if not isinstance(entry, dict):
+            continue
+        item_upper = entry.get("upper") if isinstance(entry.get("upper"), dict) else {}
+        cnt_info = entry.get("cnt_info") if isinstance(entry.get("cnt_info"), dict) else {}
+        items.append(
+            FavListItem(
+                title=_as_str(entry.get("title")),
+                author=_as_str(item_upper.get("name")),
+                bvid=_as_str(entry.get("bvid")),
+                duration=_as_int(entry.get("duration")),
+                play=_as_int(cnt_info.get("play")),
+            )
+        )
+    return FavListInfo(
+        media_id=resolved_id,
+        title=title,
+        owner_name=_as_str(upper.get("name")) or "未知 UP 主",
+        owner_mid=_as_int(upper.get("mid")),
+        cover_url=_as_str(media.get("cover")),
+        description=_as_str(media.get("intro")),
+        media_count=max(_as_int(media.get("media_count")), len(items)),
+        items=items,
     )

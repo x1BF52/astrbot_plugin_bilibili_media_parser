@@ -12,7 +12,7 @@ import tempfile
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
@@ -41,12 +41,16 @@ from .bilibili_parser.extractor import (
     extract_video_references,
 )
 from .bilibili_parser.live_monitor import (
+    DEFAULT_LIVE_END_TEMPLATE,
+    DEFAULT_LIVE_START_TEMPLATE,
     LiveSubscriptionStore,
+    render_live_notice,
     should_notify_live_end,
     should_notify_live_start,
 )
 from .bilibili_parser.models import (
     AudioInfo,
+    LiveInfo,
     VideoInfo,
 )
 from .bilibili_parser.renderer import (
@@ -59,6 +63,8 @@ from .bilibili_parser.renderer import (
     build_card_context,
     build_dynamic_card_context,
     build_dynamic_text_fallback,
+    build_favlist_card_context,
+    build_favlist_text_fallback,
     build_live_card_context,
     build_live_text_fallback,
     build_text_fallback,
@@ -68,8 +74,18 @@ from .bilibili_parser.renderer import (
     make_qr_data_uri,
 )
 
-# 走通用内容卡片流程的引用类型（专栏/直播/动态/番剧/UP 主）。
-_CONTENT_KINDS = {"article", "live", "dynamic", "ep", "ss", "user"}
+# 走通用内容卡片流程的引用类型（专栏/直播/动态/番剧/UP 主/收藏夹）。
+_CONTENT_KINDS = {"article", "live", "dynamic", "ep", "ss", "user", "favlist"}
+
+
+def _format_size(num_bytes: int) -> str:
+    """Render a byte count as a short human-readable size for status messages."""
+    value = max(int(num_bytes or 0), 0)
+    for unit, scale in (("GB", 1024**3), ("MB", 1024**2), ("KB", 1024)):
+        if value >= scale:
+            rendered = f"{value / scale:.1f}".rstrip("0").rstrip(".")
+            return f"{rendered} {unit}"
+    return f"{value} B"
 
 
 @dataclass(slots=True)
@@ -88,6 +104,8 @@ class DownloadJob:
     state: str = "queued"
     cancel_event: asyncio.Event | None = None
     media_type: str = "video"
+    received_bytes: int = 0
+    total_bytes: int = 0
 
 
 class BilibiliParserPlugin(Star):
@@ -114,8 +132,10 @@ class BilibiliParserPlugin(Star):
         ).read_text(encoding="utf-8")
         self._cache: dict[str, tuple[float, VideoInfo]] = {}
         self._audio_cache: dict[str, tuple[float, AudioInfo]] = {}
-        self._content_cache: dict[str, tuple[float, Any]] = {}
+        # 值结构：(写入时间, 过期时间, 内容对象)，按条目各自过期。
+        self._content_cache: dict[str, tuple[float, float, Any]] = {}
         self._inflight: dict[str, asyncio.Task[VideoInfo]] = {}
+        self._audio_inflight: dict[str, asyncio.Task[AudioInfo]] = {}
         self._cache_lock = asyncio.Lock()
         self._card_cache: dict[str, tuple[float, str]] = {}
         self._pending_downloads: dict[str, PendingDownload] = {}
@@ -356,39 +376,65 @@ class BilibiliParserPlugin(Star):
     async def _notify_live_start(
         self, store: LiveSubscriptionStore, room_id: int, title: str
     ) -> None:
-        message = (
-            f"你订阅的直播间开播啦！\n房间号：{room_id}\n标题：{title}\n"
-            f"https://live.bilibili.com/{room_id}"
+        # 复用同一次直播信息请求：既渲染卡片，也给自定义文案提供主播昵称。
+        info = await self._fetch_live_info_safe(room_id)
+        up_name = info.owner_name if info is not None else ""
+        body = render_live_notice(
+            self._config_str("live_start_template", ""),
+            default=DEFAULT_LIVE_START_TEMPLATE,
+            room_id=room_id,
+            title=title,
+            up_name=up_name,
+            url=f"https://live.bilibili.com/{room_id}",
         )
-        chain = await self._build_live_notice_chain(room_id, message)
+        chain = await self._build_live_notice_chain(info, body)
         await self._push_live_notice(store, room_id, chain)
 
     async def _notify_live_end(
         self, store: LiveSubscriptionStore, room_id: int, title: str
     ) -> None:
-        message = (
-            f"你订阅的直播间已下播。\n房间号：{room_id}\n标题：{title}\n"
-            f"https://live.bilibili.com/{room_id}"
+        body = render_live_notice(
+            self._config_str("live_end_template", ""),
+            default=DEFAULT_LIVE_END_TEMPLATE,
+            room_id=room_id,
+            title=title,
+            url=f"https://live.bilibili.com/{room_id}",
         )
-        await self._push_live_notice(
-            store, room_id, MessageChain([Comp.Plain(message)])
-        )
+        # 下播提醒保持纯文本，不附带直播卡片。
+        chain = await self._build_live_notice_chain(None, body)
+        await self._push_live_notice(store, room_id, chain)
 
-    async def _build_live_notice_chain(
-        self, room_id: int, message: str
-    ) -> MessageChain:
-        """开播提醒优先发直播长图，取数据或渲染失败时退回纯文本。"""
+    async def _fetch_live_info_safe(self, room_id: int) -> LiveInfo | None:
+        """Fetch live info for a notice; failures fall back to a text-only notice."""
         try:
-            info = await self._client.fetch_live_info(
+            return await self._client.fetch_live_info(
                 ResolvedVideo("live", str(room_id))
             )
-            image_path = await self._render_content_card("live", info)
         except Exception:
-            logger.exception("B站直播监控：开播提醒卡片渲染失败，改发文本提醒")
-            return MessageChain([Comp.Plain(message)])
-        return MessageChain(
-            [Comp.Image.fromFileSystem(image_path), Comp.Plain(message)]
-        )
+            logger.exception("B站直播监控：获取直播信息失败，将只发送文本提醒")
+            return None
+
+    async def _build_live_notice_chain(
+        self, info: LiveInfo | None, body: str
+    ) -> MessageChain:
+        """Build a notice chain: optional @全体成员, optional live card, then text."""
+        parts: list[Any] = []
+        if self._live_notify_at_all():
+            try:
+                parts.append(Comp.At(qq="all"))
+            except Exception:
+                logger.debug("B站直播监控：当前适配器不支持 @全体成员，已跳过")
+        if info is not None:
+            try:
+                image_path = await self._render_content_card("live", info)
+                parts.append(Comp.Image.fromFileSystem(image_path))
+            except Exception:
+                logger.exception("B站直播监控：开播提醒卡片渲染失败，改发文本提醒")
+        parts.append(Comp.Plain(body))
+        return MessageChain(parts)
+
+    def _live_notify_at_all(self) -> bool:
+        return bool(self.config.get("live_notify_at_all", False))
 
     async def _push_live_notice(
         self, store: LiveSubscriptionStore, room_id: int, chain: MessageChain
@@ -780,12 +826,26 @@ class BilibiliParserPlugin(Star):
             cached = self._audio_cache.get(key)
             if cached and ttl > 0 and now - cached[0] < ttl:
                 return cached[1]
+            # 与视频共用同一套 inflight 去重：并发解析同一音频时只请求一次。
+            task = self._audio_inflight.get(key)
+            if task is None:
+                task = asyncio.create_task(self._client.fetch_audio_info(resolved))
+                self._audio_inflight[key] = task
 
-        audio = await self._client.fetch_audio_info(resolved)
-        if ttl > 0:
-            async with self._cache_lock:
-                self._audio_cache[key] = (time.monotonic(), audio)
-                self._prune_audio_cache(ttl)
+        try:
+            audio = await task
+            succeeded = True
+        except BaseException:
+            succeeded = False
+            raise
+        finally:
+            if task.done():
+                async with self._cache_lock:
+                    if self._audio_inflight.get(key) is task:
+                        self._audio_inflight.pop(key, None)
+                    if succeeded and ttl > 0:
+                        self._audio_cache[key] = (time.monotonic(), audio)
+                        self._prune_audio_cache(ttl)
         return audio
 
     def _prune_audio_cache(self, ttl: int) -> None:
@@ -808,14 +868,9 @@ class BilibiliParserPlugin(Star):
         cache_key = f"audio:{audio.canonical_id}"
         now = time.monotonic()
         card_ttl = self._config_int("card_cache_seconds", 300, 0, 3600)
-        cached = self._card_cache.get(cache_key)
-        if (
-            cached
-            and card_ttl > 0
-            and now - cached[0] < card_ttl
-            and Path(cached[1]).is_file()
-        ):
-            return cached[1]
+        cached_path = self._cached_card_path(cache_key)
+        if cached_path:
+            return cached_path
 
         cover_src, avatar_src = await asyncio.gather(
             self._client.fetch_image_data_uri(
@@ -898,7 +953,7 @@ class BilibiliParserPlugin(Star):
             return
 
         kind = resolved.kind
-        if kind in {"article", "dynamic"}:
+        if kind in {"article", "dynamic", "ep", "ss"}:
             info = await self._with_content_ai_summary(event, kind, info)
         type_label = self._content_type_label(kind)
         if self.config.get("render_mode", "image_card") == "text":
@@ -939,8 +994,10 @@ class BilibiliParserPlugin(Star):
 
         async with self._cache_lock:
             cached = self._content_cache.get(key)
-            if cached and ttl > 0 and now - cached[0] < ttl:
-                return cached[1]
+            # 缓存按条目记录各自的过期时间：直播 60 秒、其他 300 秒，
+            # 用同一个 cutoff 会让直播刷新顺带清掉还没过期的专栏/动态缓存。
+            if cached and ttl > 0 and cached[1] > now:
+                return cached[2]
 
         if resolved.kind == "article":
             info = await self._client.fetch_article_info(resolved)
@@ -950,22 +1007,22 @@ class BilibiliParserPlugin(Star):
             info = await self._client.fetch_bangumi_info(resolved)
         elif resolved.kind == "user":
             info = await self._client.fetch_user_info(resolved)
+        elif resolved.kind == "favlist":
+            info = await self._client.fetch_favlist_info(resolved)
         else:
             info = await self._client.fetch_dynamic_info(resolved)
         if ttl > 0:
             async with self._cache_lock:
-                self._content_cache[key] = (time.monotonic(), info)
-                self._prune_content_cache(ttl)
+                self._content_cache[key] = (time.monotonic(), time.monotonic() + ttl, info)
+                self._prune_content_cache()
         return info
 
-    def _prune_content_cache(self, ttl: int) -> None:
-        if len(self._content_cache) <= 512:
-            return
-        cutoff = time.monotonic() - ttl
+    def _prune_content_cache(self) -> None:
+        now = time.monotonic()
         self._content_cache = {
             cache_key: entry
             for cache_key, entry in self._content_cache.items()
-            if entry[0] >= cutoff
+            if entry[1] > now
         }
         while len(self._content_cache) > 512:
             oldest_key = min(
@@ -981,17 +1038,14 @@ class BilibiliParserPlugin(Star):
             card_ttl = self._config_int("live_cache_seconds", 60, 0, 3600)
         else:
             card_ttl = self._config_int("card_cache_seconds", 300, 0, 3600)
-        cached = self._card_cache.get(cache_key)
-        if (
-            cached
-            and card_ttl > 0
-            and now - cached[0] < card_ttl
-            and Path(cached[1]).is_file()
-        ):
-            return cached[1]
+        cached_path = self._cached_card_path(cache_key)
+        if cached_path:
+            return cached_path
 
         # UP 主名片没有封面，硬要渲染会出现“封面暂时无法加载”占位块。
         cover_url = "" if kind == "user" else info.cover_url
+        # 只有内容本身确实带封面时才显示占位块；纯文字动态/专栏不应出现灰块。
+        has_cover = bool(cover_url)
         avatar_url = (
             getattr(info, "author_face_url", "")
             or getattr(info, "owner_face_url", "")
@@ -1010,6 +1064,7 @@ class BilibiliParserPlugin(Star):
                 cover_src=cover_src,
                 avatar_src=avatar_src,
                 qr_src=make_qr_data_uri(info.canonical_url),
+                has_cover=has_cover,
             )
         elif kind == "live":
             data = build_live_card_context(
@@ -1017,6 +1072,7 @@ class BilibiliParserPlugin(Star):
                 cover_src=cover_src,
                 avatar_src=avatar_src,
                 qr_src=make_qr_data_uri(info.canonical_url),
+                has_cover=has_cover,
             )
         elif kind in {"ep", "ss"}:
             data = build_bangumi_card_context(
@@ -1024,6 +1080,7 @@ class BilibiliParserPlugin(Star):
                 cover_src=cover_src,
                 avatar_src=avatar_src,
                 qr_src=make_qr_data_uri(info.canonical_url),
+                has_cover=has_cover,
             )
         elif kind == "user":
             data = build_user_card_context(
@@ -1031,17 +1088,25 @@ class BilibiliParserPlugin(Star):
                 avatar_src=avatar_src,
                 qr_src=make_qr_data_uri(info.canonical_url),
             )
+        elif kind == "favlist":
+            data = build_favlist_card_context(
+                info,
+                cover_src=cover_src,
+                avatar_src=avatar_src,
+                qr_src=make_qr_data_uri(info.canonical_url),
+                has_cover=has_cover,
+            )
         else:
             gallery_srcs: list[str] = []
-            if info.images:
-                # 封面已经展示第一张图，图集只展示其余图片，避免重复。
-                extra_urls = info.images[1:]
+            # 转发动态的封面可能来自被转发的原文，图集取剩余图片时也要照顾到。
+            gallery_urls = info.images[1:] if info.images else info.forward_images[1:]
+            if gallery_urls:
                 gallery_srcs = [
                     src
                     for src in await asyncio.gather(
                         *(
                             self._client.fetch_image_data_uri(url, max_dimension=640)
-                            for url in extra_urls[:8]
+                            for url in gallery_urls[:8]
                         )
                     )
                     if src
@@ -1052,6 +1117,7 @@ class BilibiliParserPlugin(Star):
                 avatar_src=avatar_src,
                 qr_src=make_qr_data_uri(info.canonical_url),
                 gallery_srcs=gallery_srcs,
+                has_cover=has_cover,
             )
         image_path = await self.html_render(
             self._content_template,
@@ -1078,6 +1144,7 @@ class BilibiliParserPlugin(Star):
             "ep": "番剧",
             "ss": "番剧",
             "user": "UP 主",
+            "favlist": "收藏夹",
         }.get(kind, "内容")
 
     @staticmethod
@@ -1090,6 +1157,8 @@ class BilibiliParserPlugin(Star):
             return build_bangumi_text_fallback(info)
         if kind == "user":
             return build_user_text_fallback(info)
+        if kind == "favlist":
+            return build_favlist_text_fallback(info)
         return build_dynamic_text_fallback(info)
 
     def _prune_cache(self, ttl: int) -> None:
@@ -1109,12 +1178,12 @@ class BilibiliParserPlugin(Star):
             )
             self._cache.pop(oldest_key, None)
 
-    def _prune_card_cache(self, ttl: int) -> None:
-        """Bound the in-memory rendered-card cache and delete dropped files."""
-        cutoff = time.monotonic() - ttl
-        kept: dict[str, tuple[float, str]] = {}
+    def _prune_card_cache(self) -> None:
+        """Drop expired rendered cards and delete their files."""
+        now = time.monotonic()
+        kept: dict[str, tuple[float, str, float]] = {}
         for cache_key, entry in self._card_cache.items():
-            if entry[0] >= cutoff:
+            if entry[2] > now:
                 kept[cache_key] = entry
             else:
                 self._delete_card_file(entry[1])
@@ -1126,6 +1195,13 @@ class BilibiliParserPlugin(Star):
             )
             self._delete_card_file(self._card_cache[oldest_key][1])
             self._card_cache.pop(oldest_key, None)
+
+    def _cached_card_path(self, cache_key: str) -> str:
+        """Return the cached card image path when it is still valid."""
+        entry = self._card_cache.get(cache_key)
+        if entry is None or entry[2] <= time.monotonic():
+            return ""
+        return entry[1] if Path(entry[1]).is_file() else ""
 
     @staticmethod
     def _delete_card_file(path: str) -> None:
@@ -1143,8 +1219,10 @@ class BilibiliParserPlugin(Star):
         previous = self._card_cache.get(cache_key)
         if previous and previous[1] != image_path:
             self._delete_card_file(previous[1])
-        self._card_cache[cache_key] = (now, image_path)
-        self._prune_card_cache(ttl)
+        # 每条记录自带过期时间：直播卡片 60 秒、视频/专栏 300 秒，
+        # 各自过期互不影响，避免直播刷新时把别的长图一起删掉。
+        self._card_cache[cache_key] = (now, image_path, now + ttl)
+        self._prune_card_cache()
 
     async def _with_optional_summary(
         self, event: AstrMessageEvent, video: VideoInfo, *, force: bool = False
@@ -1296,6 +1374,13 @@ class BilibiliParserPlugin(Star):
             description = info.summary
             category = info.category or "专栏"
             content_label = "专栏"
+        elif kind in {"ep", "ss"}:
+            material = info.evaluate
+            source = "番剧简介"
+            title = info.title
+            description = info.new_ep_desc or info.ep_title
+            category = "番剧"
+            content_label = "番剧"
         else:
             material = info.content
             source = "动态正文"
@@ -1635,6 +1720,7 @@ class BilibiliParserPlugin(Star):
                     max_bytes=max_megabytes * 1024 * 1024,
                     timeout_seconds=timeout,
                     cancel_event=job.cancel_event,
+                    on_progress=self._download_progress_callback(job),
                 )
                 video_base64 = await asyncio.to_thread(
                     self._encode_media_file, video_path
@@ -1733,6 +1819,7 @@ class BilibiliParserPlugin(Star):
                     max_bytes=max_megabytes * 1024 * 1024,
                     timeout_seconds=timeout,
                     cancel_event=job.cancel_event,
+                    on_progress=self._download_progress_callback(job),
                 )
                 audio_base64 = await asyncio.to_thread(
                     self._encode_media_file, audio_path
@@ -1768,14 +1855,9 @@ class BilibiliParserPlugin(Star):
         cache_key = self._card_cache_key(video)
         now = time.monotonic()
         card_ttl = self._config_int("card_cache_seconds", 300, 0, 3600)
-        cached = self._card_cache.get(cache_key)
-        if (
-            cached
-            and card_ttl > 0
-            and now - cached[0] < card_ttl
-            and Path(cached[1]).is_file()
-        ):
-            return cached[1]
+        cached_path = self._cached_card_path(cache_key)
+        if cached_path:
+            return cached_path
         avatar_urls = [video.owner_face_url]
         for comment in video.featured_comments:
             avatar_urls.append(comment.author_face_url)
@@ -2163,6 +2245,20 @@ class BilibiliParserPlugin(Star):
     def _finish_download_job(job: DownloadJob, state: str) -> None:
         job.state = state
 
+    @staticmethod
+    def _download_progress_callback(job: DownloadJob) -> Callable[[int, int], None]:
+        """Record live byte counters on the job so 下载状态 can show a percentage.
+
+        The callback runs inside the download loop, so it only mutates plain
+        int fields; total is 0 when the server omits Content-Length.
+        """
+
+        def update(received: int, total: int) -> None:
+            job.received_bytes = received
+            job.total_bytes = total
+
+        return update
+
     async def _handle_download_status(self, event: AstrMessageEvent):
         key = self._download_key(event)
         async with self._download_lock:
@@ -2178,8 +2274,21 @@ class BilibiliParserPlugin(Star):
             "cancelled": "已取消",
         }
         scope = "音频" if job.media_type == "audio" else f"P{job.page}"
+        progress = ""
+        if job.state == "downloading" and job.received_bytes > 0:
+            if job.total_bytes > 0:
+                percent = min(
+                    int(job.received_bytes * 100 / job.total_bytes), 100
+                )
+                progress = (
+                    f"，进度 {percent}%"
+                    f"（{_format_size(job.received_bytes)}"
+                    f"/{_format_size(job.total_bytes)}）"
+                )
+            else:
+                progress = f"，已下载 {_format_size(job.received_bytes)}"
         yield event.plain_result(
-            f"下载状态：{labels.get(job.state, job.state)}（{scope}）"
+            f"下载状态：{labels.get(job.state, job.state)}（{scope}）{progress}"
         )
 
     async def _handle_download_cancel(self, event: AstrMessageEvent):
@@ -2201,11 +2310,11 @@ class BilibiliParserPlugin(Star):
 
     @staticmethod
     def _card_cache_key(video: VideoInfo) -> str:
-        comments = [
-            (comment.author_name, comment.content, [reply.content for reply in comment.replies])
-            for comment in video.featured_comments
-        ]
-        payload = repr((video.canonical_id, video.summary, comments)).encode("utf-8")
+        # 热门评论每次都是随机抽取，若把它纳入缓存键，同一视频的长图缓存会
+        # 永远无法命中，等于白渲染。真正影响卡片正文的只有编号与 AI 概要。
+        payload = repr(
+            (video.canonical_id, video.summary, video.summary_source)
+        ).encode("utf-8")
         return hashlib.sha256(payload).hexdigest()
 
     def _duplicate_scope(self, event: AstrMessageEvent) -> str:
@@ -2241,6 +2350,10 @@ class BilibiliParserPlugin(Star):
             value = default
         return max(minimum, min(value, maximum))
 
+    def _config_str(self, key: str, default: str = "") -> str:
+        value = self.config.get(key, default)
+        return default if value is None else str(value)
+
     async def terminate(self) -> None:
         for task in self._inflight.values():
             if not task.done():
@@ -2248,6 +2361,12 @@ class BilibiliParserPlugin(Star):
         if self._inflight:
             await asyncio.gather(*self._inflight.values(), return_exceptions=True)
         self._inflight.clear()
+        for task in self._audio_inflight.values():
+            if not task.done():
+                task.cancel()
+        if self._audio_inflight:
+            await asyncio.gather(*self._audio_inflight.values(), return_exceptions=True)
+        self._audio_inflight.clear()
         if self._live_monitor_task is not None:
             self._live_monitor_task.cancel()
             try:
@@ -2263,8 +2382,8 @@ class BilibiliParserPlugin(Star):
         self._summary_cache.clear()
         self._live_status_cache.clear()
         # 渲染出来的长图存在磁盘上，只清字典会把文件留在 AstrBot 的渲染目录里。
-        for _, image_path in self._card_cache.values():
-            self._delete_card_file(image_path)
+        for entry in self._card_cache.values():
+            self._delete_card_file(entry[1])
         self._card_cache.clear()
         for cancel_event in self._transcription_cancels:
             cancel_event.set()

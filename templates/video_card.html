@@ -313,6 +313,23 @@
       </section>
       {% endif %}
 
+      {% if collection_parts %}
+      <section class="section">
+        <div class="section-title">合集{% if collection_title %}：{{ collection_title | safe }}{% endif %}
+          <span class="source">共 {{ collection_parts | length }}{% if collection_more != "0" %}，还有 {{ collection_more }} 个未显示{% endif %}</span>
+        </div>
+        <ol class="part-list">
+          {% for part in collection_parts %}
+          <li class="part-item">
+            <span class="part-index">{{ part.index }}</span>
+            <span class="part-title">{{ part.title | safe }}</span>
+            <span class="part-duration">{{ part.duration }}</span>
+          </li>
+          {% endfor %}
+        </ol>
+      </section>
+      {% endif %}
+
       {% if featured_comments %}
       <section class="section">
         <div class="section-title">前排评论 <span class="source">随机摘选 {{ featured_comments | length }} 条</span></div>
@@ -324,7 +341,7 @@
             {% else %}
             <div class="comment-avatar comment-avatar-fallback">{{ comment.author_initial | safe }}</div>
             {% endif %}
-            <div class="comment-author">{{ comment.author_name | safe }}<span class="comment-like">获赞 {{ comment.like_count }}</span></div>
+            <div class="comment-author">{{ comment.author_name | safe }}<span class="comment-like">获赞 {{ comment.like_count }}</span>{% if comment.location %}<span class="comment-like">{{ comment.location | safe }}</span>{% endif %}</div>
           </div>
           <div class="copy comment-copy">{{ comment.content | safe }}</div>
           {% if comment.replies %}
@@ -338,7 +355,7 @@
                 <div class="reply-avatar reply-avatar-fallback">{{ reply.author_initial | safe }}</div>
                 {% endif %}
                 <div>
-                  <div class="reply-name">{{ reply.author_name | safe }}<span class="reply-to">回复 {{ comment.author_name | safe }}</span><span class="comment-like">获赞 {{ reply.like_count }}</span></div>
+                  <div class="reply-name">{{ reply.author_name | safe }}<span class="reply-to">回复 {{ comment.author_name | safe }}</span><span class="comment-like">获赞 {{ reply.like_count }}</span>{% if reply.location %}<span class="comment-like">{{ reply.location | safe }}</span>{% endif %}</div>
                   <div class="reply-copy">{{ reply.content | safe }}</div>
                 </div>
               </div>

@@ -152,8 +152,30 @@ class ExtractorTests(unittest.TestCase):
         result = extract_video_reference("https://space.bilibili.com/13157457")
         self.assertEqual((result.kind, result.value), ("user", "13157457"))
 
+    def test_extracts_user_from_space_video_and_dynamic_subpages(self):
+        for url in (
+            "https://space.bilibili.com/13157457/video",
+            "https://space.bilibili.com/13157457/dynamic",
+            "https://www.bilibili.com/space/13157457",
+            "https://m.bilibili.com/space/13157457",
+        ):
+            with self.subTest(url=url):
+                result = extract_video_reference(url)
+                self.assertEqual((result.kind, result.value), ("user", "13157457"))
+
+    def test_extracts_favlist_from_space_url(self):
+        result = extract_video_reference(
+            "https://space.bilibili.com/13157457/favlist?fid=123456"
+        )
+        self.assertEqual((result.kind, result.value), ("favlist", "13157457:123456"))
+
+    def test_ignores_favlist_url_without_fid(self):
+        self.assertIsNone(
+            extract_video_reference("https://space.bilibili.com/13157457/favlist")
+        )
+
     def test_ignores_space_subpage_without_content_id(self):
-        # 空间主页的子页（合集、相册等）没有稳定含义，仍然忽略；
+        # 空间主页的其他子页（合集、相册等）没有稳定含义，仍然忽略；
         # 带 BV 的 space 链接由更早的分支命中，不受这里影响。
         for url in (
             "https://space.bilibili.com/13157457/channel/collectiondetail?sid=1",
@@ -161,6 +183,32 @@ class ExtractorTests(unittest.TestCase):
         ):
             with self.subTest(url=url):
                 self.assertIsNone(extract_video_reference(url))
+
+    def test_extracts_bangumi_uri(self):
+        cases = {
+            "bilibili://bangumi/play/ep836366": ("ep", "836366"),
+            "bilibili://bangumi/play/ss42202": ("ss", "42202"),
+            "bilibili://bangumi/42202": ("ss", "42202"),
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                result = extract_video_reference(text)
+                self.assertEqual((result.kind, result.value), expected)
+
+    def test_extracts_space_and_dynamic_uris(self):
+        cases = {
+            "bilibili://space/13157457": ("user", "13157457"),
+            "bilibili://space/13157457/video": ("user", "13157457"),
+            "bilibili://user/13157457": ("user", "13157457"),
+            "bilibili://dynamic/967717348014293017": (
+                "dynamic",
+                "967717348014293017",
+            ),
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                result = extract_video_reference(text)
+                self.assertEqual((result.kind, result.value), expected)
 
     def test_extracts_video_from_space_url_with_bvid(self):
         result = extract_video_reference(

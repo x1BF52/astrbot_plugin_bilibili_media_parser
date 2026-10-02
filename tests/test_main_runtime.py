@@ -316,6 +316,29 @@ class CardRenderingTests(unittest.TestCase):
         html = Path(path).read_text(encoding="utf-8")
         self.assertNotIn("分 P 列表", html)
 
+    def test_favlist_renders_a_card(self):
+        favlist = MODELS.favlist_from_api_data(
+            {
+                "media": {
+                    "id": 123456,
+                    "title": "收藏夹标题",
+                    "cover": "https://i0.hdslb.com/bfs/fav/cover.jpg",
+                    "intro": "收藏夹简介",
+                    "media_count": 2,
+                    "upper": {"mid": 13157457, "name": "收藏夹主人"},
+                },
+                "medias": [
+                    {"title": "视频一", "bvid": "BV1", "duration": 100},
+                    {"title": "视频二", "bvid": "BV2", "duration": 200},
+                ],
+            },
+            media_id=123456,
+        )
+        html = self.render_content("favlist", favlist)
+        self.assertIn("B站收藏夹解析", html)
+        self.assertIn("收藏夹标题", html)
+        self.assertIn("视频一", html)
+
 
 class SummaryTests(unittest.TestCase):
     def setUp(self):
@@ -483,6 +506,98 @@ class DownloadSlotTests(unittest.TestCase):
             return await task
 
         self.assertFalse(asyncio.run(run()))
+
+
+class DownloadStatusTests(unittest.TestCase):
+    def _status_text(self, plugin, job):
+        event = FakeEvent()
+        plugin._download_jobs[plugin._download_key(event)] = job
+        results = asyncio.run(_collect(plugin._handle_download_status(event)))
+        return "\n".join(results)
+
+    def test_status_reports_percentage_and_sizes(self):
+        plugin = make_plugin()
+        job = PLUGIN.DownloadJob(time.monotonic(), 1, state="downloading")
+        job.received_bytes = 5 * 1024 * 1024
+        job.total_bytes = 10 * 1024 * 1024
+        text = self._status_text(plugin, job)
+        self.assertIn("进度 50%", text)
+        self.assertIn("5 MB", text)
+        self.assertIn("10 MB", text)
+
+    def test_status_without_total_shows_downloaded_size(self):
+        plugin = make_plugin()
+        job = PLUGIN.DownloadJob(time.monotonic(), 1, state="downloading")
+        job.received_bytes = 2048
+        job.total_bytes = 0
+        text = self._status_text(plugin, job)
+        self.assertIn("已下载 2 KB", text)
+
+    def test_terminate_deletes_rendered_card_files(self):
+        plugin = make_plugin()
+        with TemporaryDirectory() as tmp:
+            card = Path(tmp) / "card.jpg"
+            card.write_text("x", encoding="utf-8")
+            now = time.monotonic()
+            plugin._card_cache["k"] = (now, str(card), now + 300)
+
+            async def fake_close():
+                return None
+
+            plugin._client.close = fake_close
+            asyncio.run(plugin.terminate())
+
+            self.assertFalse(card.exists())
+            self.assertEqual(plugin._card_cache, {})
+
+
+class LiveNoticeTests(unittest.TestCase):
+    def test_live_start_notice_uses_template_and_at_all(self):
+        async def run():
+            plugin = make_plugin(
+                enable_live_monitor=True,
+                live_notify_at_all=True,
+                live_start_template="{up_name} 开播了：{title}",
+            )
+            live = MODELS.live_from_api_data(LIVE_DATA)
+
+            async def fake_live_info(_resolved):
+                return live
+
+            async def fake_render(_kind, _info):
+                return "fake-card.jpg"
+
+            plugin._client.fetch_live_info = fake_live_info
+            plugin._render_content_card = fake_render
+
+            store = PLUGIN.LiveSubscriptionStore()
+            store.add(5440, "fake:GroupMessage:1")
+            await plugin._notify_live_start(store, 5440, "标题")
+            plugin._live_monitor_task.cancel()
+            try:
+                await plugin._live_monitor_task
+            except asyncio.CancelledError:
+                pass
+            return plugin
+
+        plugin = asyncio.run(run())
+        _umo, chain = plugin.context.sent[0]
+        self.assertEqual(chain[0].type, "at")
+        self.assertEqual(chain[0].qq, "all")
+        self.assertEqual(chain[-1].text, "主播 开播了：标题")
+
+    def test_live_end_notice_uses_template_without_image(self):
+        plugin = make_plugin(live_end_template="[{room_id}] 下播了")
+        store = PLUGIN.LiveSubscriptionStore()
+        store.add(5440, "fake:GroupMessage:1")
+        asyncio.run(plugin._notify_live_end(store, 5440, "标题"))
+        _umo, chain = plugin.context.sent[0]
+        self.assertEqual(len(chain), 1)
+        self.assertEqual(chain[-1].text, "[5440] 下播了")
+
+
+async def _collect(generator) -> list:
+    return [item async for item in generator]
 
 
 if __name__ == "__main__":

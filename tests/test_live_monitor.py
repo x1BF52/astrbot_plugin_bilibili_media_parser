@@ -1,10 +1,13 @@
 import unittest
 
 from bilibili_parser.live_monitor import (
+    DEFAULT_LIVE_END_TEMPLATE,
+    DEFAULT_LIVE_START_TEMPLATE,
     MAX_PER_UMO,
     MAX_TOTAL,
     MAX_UMOS_PER_ROOM,
     LiveSubscriptionStore,
+    render_live_notice,
     should_notify_live_end,
     should_notify_live_start,
 )
@@ -141,6 +144,51 @@ class ShouldNotifyLiveEndTests(unittest.TestCase):
     def test_no_notification_when_already_idle(self):
         self.assertFalse(should_notify_live_end(0, 0))
         self.assertFalse(should_notify_live_end(2, 0))
+
+
+class RenderLiveNoticeTests(unittest.TestCase):
+    def test_empty_template_uses_builtin_start_text(self):
+        text = render_live_notice(
+            "",
+            default=DEFAULT_LIVE_START_TEMPLATE,
+            room_id=6,
+            title="标题",
+            up_name="主播",
+            url="https://live.bilibili.com/6",
+        )
+        self.assertIn("开播", text)
+        self.assertIn("房间号：6", text)
+        self.assertIn("标题：标题", text)
+
+    def test_custom_template_fills_all_placeholders(self):
+        text = render_live_notice(
+            "{up_name} 开播了！{title} @ {url}",
+            default=DEFAULT_LIVE_START_TEMPLATE,
+            room_id=6,
+            title="标题",
+            up_name="主播",
+            url="https://live.bilibili.com/6",
+        )
+        self.assertEqual(text, "主播 开播了！标题 @ https://live.bilibili.com/6")
+
+    def test_unknown_placeholder_falls_back_to_builtin_text(self):
+        # 用户把占位符写错时不能吞掉提醒，退回内置文案。
+        text = render_live_notice(
+            "{unknown}",
+            default=DEFAULT_LIVE_END_TEMPLATE,
+            room_id=6,
+            title="标题",
+            url="https://live.bilibili.com/6",
+        )
+        self.assertIn("已下播", text)
+
+    def test_missing_up_name_renders_empty(self):
+        text = render_live_notice(
+            "[{up_name}]",
+            default=DEFAULT_LIVE_START_TEMPLATE,
+            room_id=6,
+        )
+        self.assertEqual(text, "[]")
 
 
 if __name__ == "__main__":

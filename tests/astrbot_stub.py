@@ -68,6 +68,17 @@ class _Record:
         return {"type": "record", "data": {"base64": content}}
 
 
+class _At:
+    def __init__(self, qq: str = "", name: str = "") -> None:
+        self.type = "at"
+        self.qq = qq
+        self.name = name
+        self.data = {"qq": qq, "name": name}
+
+    def __repr__(self) -> str:
+        return f"At(qq={self.qq!r})"
+
+
 class MessageChain(list):
     def __init__(self, chain: Any = None) -> None:
         super().__init__(chain or [])
@@ -122,6 +133,7 @@ def install_astrbot_stub() -> None:
 
     components = types.ModuleType("astrbot.api.message_components")
     components.Plain = Plain
+    components.At = _At
     components.Image = _Image
     components.Video = _Video
     components.Record = _Record

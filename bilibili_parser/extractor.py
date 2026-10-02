@@ -9,15 +9,26 @@ from urllib.parse import unquote, urlparse
 
 
 ReferenceKind = Literal[
-    "bvid", "aid", "auid", "article", "live", "dynamic", "ep", "ss", "user", "url"
+    "bvid",
+    "aid",
+    "auid",
+    "article",
+    "live",
+    "dynamic",
+    "ep",
+    "ss",
+    "user",
+    "favlist",
+    "url",
 ]
 
 _BVID_RE = re.compile(r"(?<![0-9A-Za-z])BV[0-9A-Za-z]{10}(?![0-9A-Za-z])", re.I)
 _AID_RE = re.compile(r"(?<![0-9A-Za-z])av(\d{1,20})(?!\d)", re.I)
 _AUID_RE = re.compile(r"(?<![0-9A-Za-z])au(\d{1,20})(?!\d)", re.I)
 _BILI_URI_RE = re.compile(
-    r"bilibili://(video|live|opus|article|audio)/"
-    r"(BV[0-9A-Za-z]{10}|cv\d{1,20}|au\d{1,20}|\d{1,20})",
+    r"bilibili://"
+    r"(video|live|opus|article|audio|dynamic|bangumi|space|user|favlist|medialist)"
+    r"/([^\s/?#]+(?:/[^\s/?#]+)*)",
     re.I,
 )
 _URL_RE = re.compile(
@@ -61,6 +72,8 @@ class VideoReference:
             return f"ss{self.value}"
         if self.kind == "user":
             return f"uid{self.value}"
+        if self.kind == "favlist":
+            return f"fav{self.value}"
         return self.value
 
 
@@ -124,12 +137,31 @@ def _iter_strings(value: Any, *, depth: int = 0, seen: set[int] | None = None) -
         yield from _iter_strings(attributes, depth=depth + 1, seen=seen)
 
 
-def _reference_from_uri(scheme: str, value: str, source: str) -> VideoReference:
+def _reference_from_uri(
+    scheme: str, value: str, source: str
+) -> VideoReference | None:
     scheme = scheme.lower()
     if scheme == "live":
         return VideoReference("live", value, source)
-    if scheme == "opus":
+    if scheme in {"opus", "dynamic"}:
         return VideoReference("dynamic", value, source)
+    if scheme in {"space", "user"}:
+        # 分享 URI 可能带子页后缀，如 bilibili://space/12345/video。
+        uid_match = re.match(r"(\d{1,20})", value)
+        if uid_match:
+            return VideoReference("user", uid_match.group(1), source)
+        return None
+    if scheme == "bangumi":
+        # bilibili://bangumi/play/ep123、bilibili://bangumi/season/ss456 等。
+        ep_match = re.search(r"ep(\d{1,20})", value, re.I)
+        if ep_match:
+            return VideoReference("ep", ep_match.group(1), source)
+        ss_match = re.search(r"ss(\d{1,20})", value, re.I)
+        if ss_match:
+            return VideoReference("ss", ss_match.group(1), source)
+        if value.isdigit():
+            return VideoReference("ss", value, source)
+        return None
     if scheme == "audio":
         if value.lower().startswith("au"):
             return VideoReference("auid", value[2:], source)
@@ -146,7 +178,11 @@ def _reference_from_text(value: str, source: str) -> VideoReference | None:
 
     uri_match = _BILI_URI_RE.search(text)
     if uri_match:
-        return _reference_from_uri(uri_match.group(1), uri_match.group(2), source)
+        reference = _reference_from_uri(
+            uri_match.group(1), uri_match.group(2), source
+        )
+        if reference is not None:
+            return reference
 
     bvid_match = _BVID_RE.search(text)
     if bvid_match:
@@ -223,15 +259,35 @@ def _reference_from_text(value: str, source: str) -> VideoReference | None:
 
     # 带 BV 的 space 链接在更早的正则分支已经命中，这里只会收到空间主页。
     try:
-        host = (urlparse(url).hostname or "").lower()
-        path = urlparse(url).path
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+        path = parsed.path
+        query = parsed.query
     except ValueError:
         return None
-    if host == "space.bilibili.com":
-        space_uid_match = re.fullmatch(r"/(\d{1,20})/?", path)
+    if host == "space.bilibili.com" or (
+        host in {"www.bilibili.com", "m.bilibili.com"}
+        and path.startswith("/space/")
+    ):
+        # space.bilibili.com/{uid}、/{uid}/video（投稿）、/{uid}/dynamic（动态）
+        # 都指向同一位 UP 主，统一解析成用户名片；
+        # /{uid}/favlist?fid=123 是收藏夹，有独立含义，单独处理。
+        space_uid_match = re.match(
+            r"(?:/space)?/(\d{1,20})(?:/([A-Za-z]+))?", path
+        )
         if space_uid_match:
-            return VideoReference("user", space_uid_match.group(1), source)
-        # 空间主页的其他子页（投稿列表、专辑、直播页）没有稳定含义，忽略。
+            uid = space_uid_match.group(1)
+            section = (space_uid_match.group(2) or "").lower()
+            if section == "favlist":
+                fid_match = re.search(r"(?:^|&)fid=(\d{1,20})", query)
+                if fid_match:
+                    return VideoReference(
+                        "favlist", f"{uid}:{fid_match.group(1)}", source
+                    )
+                return None
+            if section in {"", "video", "dynamic"}:
+                return VideoReference("user", uid, source)
+        # 其他子页（相册、合集详情、追番等）没有稳定含义，忽略。
         return None
 
     return VideoReference("url", url, source)

@@ -181,6 +181,24 @@
     "hint": "新手保持“开播提醒”。命令示例：开播提醒 订阅 21452505、开播提醒 列表、开播提醒 取消 21452505、开播提醒 取消全部；留空关闭该命令。",
     "default": "开播提醒"
   },
+  "live_notify_at_all": {
+    "type": "bool",
+    "description": "【直播】开播/下播提醒 @全体成员",
+    "hint": "默认关闭。开启后每次开播、下播提醒都会 @全体成员；仅在支持 @全体成员 的平台生效，且机器人需有相应权限，否则可能发送失败。",
+    "default": false
+  },
+  "live_start_template": {
+    "type": "string",
+    "description": "【直播】开播提醒自定义文案",
+    "hint": "留空使用内置文案。可用占位符：{room_id} 房间号、{title} 直播标题、{up_name} 主播昵称、{url} 直播间链接。写成未知占位符会自动退回内置文案。",
+    "default": ""
+  },
+  "live_end_template": {
+    "type": "string",
+    "description": "【直播】下播提醒自定义文案",
+    "hint": "留空使用内置文案。可用占位符：{room_id} 房间号、{title} 直播标题、{url} 直播间链接。",
+    "default": ""
+  },
   "live_monitor_interval_seconds": {
     "type": "int",
     "description": "【直播/高级】开播轮询间隔（秒）",
