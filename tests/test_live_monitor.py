@@ -7,10 +7,42 @@ from bilibili_parser.live_monitor import (
     MAX_TOTAL,
     MAX_UMOS_PER_ROOM,
     LiveSubscriptionStore,
+    is_quiet_time,
+    parse_quiet_hours,
     render_live_notice,
     should_notify_live_end,
     should_notify_live_start,
 )
+
+
+class QuietHoursTests(unittest.TestCase):
+    def test_empty_or_malformed_values_disable_quiet_hours(self):
+        for value in ("", "   ", "abc", "25-3", "8-8"):
+            with self.subTest(value=value):
+                self.assertIsNone(parse_quiet_hours(value))
+
+    def test_same_day_and_wrapping_windows(self):
+        self.assertEqual(parse_quiet_hours("9-18"), (9, 18))
+        self.assertEqual(parse_quiet_hours("23 - 7"), (23, 7))
+        self.assertEqual(parse_quiet_hours("0 到 8"), (0, 8))
+
+    def test_is_quiet_time_same_day_window(self):
+        quiet = parse_quiet_hours("9-18")
+        self.assertFalse(is_quiet_time(8, quiet))
+        self.assertTrue(is_quiet_time(9, quiet))
+        self.assertTrue(is_quiet_time(17, quiet))
+        self.assertFalse(is_quiet_time(18, quiet))
+
+    def test_is_quiet_time_wrapping_window(self):
+        quiet = parse_quiet_hours("23-7")
+        self.assertTrue(is_quiet_time(23, quiet))
+        self.assertTrue(is_quiet_time(0, quiet))
+        self.assertTrue(is_quiet_time(6, quiet))
+        self.assertFalse(is_quiet_time(7, quiet))
+        self.assertFalse(is_quiet_time(12, quiet))
+
+    def test_none_window_never_quiet(self):
+        self.assertFalse(is_quiet_time(3, None))
 
 
 class LiveSubscriptionStoreTests(unittest.TestCase):

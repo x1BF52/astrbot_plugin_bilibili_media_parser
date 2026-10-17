@@ -133,6 +133,18 @@
     "hint": "推荐 86400（1 天）。同一视频在有效期内再次解析会复用已生成的概要，不再抓字幕或调用模型；填 0 关闭。",
     "default": 86400
   },
+  "summary_material_max_chars": {
+    "type": "int",
+    "description": "【AI 总结】送入模型的正文长度上限",
+    "hint": "推荐 12000。专栏/动态正文与视频字幕共用这个上限，防止长文整篇塞进提示词、拉高花费或超出上下文；可填 500-50000。",
+    "default": 12000
+  },
+  "summary_prompt_extra": {
+    "type": "string",
+    "description": "【AI 总结】附加的提示词要求",
+    "hint": "留空即可。可填写额外口径，例如“用一句话概括”“以要点列表输出”“面向新手，避免术语”。会追加到内置总结提示词之后。",
+    "default": ""
+  },
   "featured_comment_candidates": {
     "type": "int",
     "description": "【评论】热门评论候选数",
@@ -197,6 +209,18 @@
     "type": "string",
     "description": "【直播】下播提醒自定义文案",
     "hint": "留空使用内置文案。可用占位符：{room_id} 房间号、{title} 直播标题、{url} 直播间链接。",
+    "default": ""
+  },
+  "live_quiet_hours": {
+    "type": "string",
+    "description": "【直播】提醒静默时段",
+    "hint": "留空关闭。写法如“23-7”（表示 23:00 到次日 07:00）或“0 到 8”。静默时段内开播/下播都不推送提醒，避免半夜刷屏；两端相同或格式错误视为关闭。",
+    "default": ""
+  },
+  "live_mention": {
+    "type": "string",
+    "description": "【直播】提醒时 @ 指定成员",
+    "hint": "留空不 @ 任何人。填写要提醒的 QQ 号，多个用英文逗号分隔，例如“10001,10002”。已开启“@全体成员”时该项不生效。",
     "default": ""
   },
   "live_monitor_interval_seconds": {

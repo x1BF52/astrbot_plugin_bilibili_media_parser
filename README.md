@@ -1,25 +1,26 @@
 # B 站全内容解析
 
-一个面向 AstrBot 的 B 站全内容解析插件。识别群聊中的 B 站视频、音频、专栏、直播、番剧、动态、UP 主主页、收藏夹等链接、短链和 QQ 小程序转发，生成带封面、UP 主、统计数据、评论和源链接的长图卡片。
+一个面向 AstrBot 的 B 站全内容解析插件。识别群聊中的 B 站视频、音频、专栏、直播、番剧、动态、UP 主主页、收藏夹、合集等链接、短链和 QQ 小程序转发，生成带封面、UP 主、统计数据、评论和源链接的长图卡片。
 
 插件创建人：`xiaowan`
 
 ## 能做什么
 
-- 自动识别 B 站视频链接（`BV`/`AV` 号）、音频链接（`bilibili.com/audio/au...`）、专栏链接（`bilibili.com/read/cv...`）、直播链接（`live.bilibili.com/...`）、番剧链接（`bilibili.com/bangumi/play/ep...`、`ss...`）、动态链接（`bilibili.com/opus/...`、`t.bilibili.com/...`）、UP 主主页链接（`space.bilibili.com/...`，含 `/video`、`/dynamic` 子页）、收藏夹链接（`space.bilibili.com/{uid}/favlist?fid=...`）、`b23.tv` 短链和 QQ 小程序分享；小程序分享中的 `bilibili://bangumi/...`、`bilibili://space/...`、`bilibili://dynamic/...` 等 URI 同样识别。
+- 自动识别 B 站视频链接（`BV`/`AV` 号）、音频链接（`bilibili.com/audio/au...`）、专栏链接（`bilibili.com/read/cv...`）、直播链接（`live.bilibili.com/...`）、番剧链接（`bilibili.com/bangumi/play/ep...`、`ss...`）、动态链接（`bilibili.com/opus/...`、`t.bilibili.com/...`）、UP 主主页链接（`space.bilibili.com/...`，含 `/video`、`/dynamic` 子页）、收藏夹链接（`space.bilibili.com/{uid}/favlist?fid=...`、`bilibili.com/medialist/play/ml...`）、合集链接（`space.bilibili.com/{uid}/channel/collectiondetail?sid=...`、`bilibili.com/list/{uid}?sid=...`）、`b23.tv` 短链和 QQ 小程序分享；小程序分享中的 `bilibili://bangumi/...`、`bilibili://space/...`、`bilibili://dynamic/...`、`bilibili://favlist/...` 等 URI 同样识别。
 - 一条消息里出现多个 B 站链接时按顺序逐个解析（`max_links_per_message` 控制，默认 3）；超出上限时会明确提示剩余条数，不会静默丢弃。
 - 封面、头像、二维码会先完整下载，再渲染成长图，避免图片“还在加载就被截图”。
 - 长图下方附带 B 站源链接；开启下载后，只在用户发送完整编号时下载视频/音频。
+- 视频链接带 `?p=N`（如 `video/BV1xx411c7mD?p=2`）时会记住目标分 P：卡片在分 P 列表中高亮“当前 P”，下载命令也默认指向该分 P。
 - 视频卡片可显示热门评论、评论头像、昵称、IP 属地（如“IP属地：上海”）和回复；多 P 视频额外列出分 P 清单（序号、标题、时长，最多 10 P）；属于合集的视频还会列出合集名称与各集清单（最多 20 集）。
 - UP 主主页会生成用户名片：昵称、头像、认证、等级、粉丝、关注、投稿数、获赞数和个人签名。
 - 可选使用 AstrBot 已保存的模型商生成 AI 总结：视频（字幕/语音转写）、专栏（正文）、动态（正文）、番剧（简介）。同一内容的概要会在 `summary_cache_seconds` 有效期内复用，不会反复调用模型。
-- AI 总结支持 B 站公开字幕、登录后的 AI 字幕，以及可选的 `faster-whisper` 语音转写。
-- 也可以不为所有链接开启自动总结：打开 `enable_manual_summary` 后，发送“视频总结 BV号或链接”只总结指定的那一个视频。
-- 直播查询命令可随时查看任意直播间状态；开播/下播提醒支持订阅直播间，主播开播或下播时自动通知，开播通知会附带完整直播卡片；提醒文案可自定义，也可选择 @全体成员。
+- AI 总结支持 B 站公开字幕、登录后的 AI 字幕，以及可选的 `faster-whisper` 语音转写；送入模型的正文统一受 `summary_material_max_chars` 长度上限保护，还可用 `summary_prompt_extra` 追加自定义口径。
+- 也可以不为所有链接开启自动总结：打开 `enable_manual_summary` 后，发送“视频总结 BV号或链接”只总结指定的那一条，支持视频、专栏、动态、番剧。
+- 直播查询命令可随时查看任意直播间状态；开播/下播提醒支持订阅直播间，主播开播或下播时自动通知，开播通知会附带完整直播卡片；提醒文案可自定义，也可 @全体成员或 @指定成员，还支持静默时段。
 - 多图动态会在卡片中展示图集（封面之外最多 8 张）；转发动态会额外展示被转发原文的文字与作者；番剧卡片附带最近 8 集的剧集列表。
-- 收藏夹会生成卡片，展示标题、创建者、简介、内容总数和前 20 条收藏内容。
+- 收藏夹会生成卡片，展示标题、创建者、简介、内容总数和前 20 条收藏内容；合集会生成卡片，展示合集标题、UP 主、简介、视频总数和前 20 个视频。
 - 音频下载直连 B 站音频接口，不需要妖狐 API Key。
-- 下载支持编号有效期、权限、冷却、每日上限、并发限制、时长/体积限制、状态查看（含下载进度百分比）和取消。
+- 下载支持编号有效期、权限、冷却、每日上限、并发限制、时长/体积限制、状态查看（含下载进度百分比）和取消；完成后回复文件大小与用时，临时直链获取失败会自动重试一次。
 - 下载与语音转写使用临时目录，发送或处理结束后自动清理文件。
 
 ## 安装
@@ -28,7 +29,7 @@
 
 上传发布包：
 
-`astrbot_plugin_bilibili_media_parser-v1.5.0.zip`
+`astrbot_plugin_bilibili_media_parser-v1.6.0.zip`
 
 安装完成后，在插件管理页面点击重载。
 
@@ -91,7 +92,7 @@ AI 总结关闭时不会调用模型。
 视频总结 https://b23.tv/xxxx
 ```
 
-插件只总结这一条并回复文字概要，其余链接照常只发解析卡片。命令关键词可用 `manual_summary_keyword` 修改；未开启该开关时，这几个字不会被插件拦截。目前只支持视频，专栏和动态在自动总结开启时本来就会生成概要。
+插件只总结这一条并回复文字概要，其余链接照常只发解析卡片。命令关键词可用 `manual_summary_keyword` 修改；未开启该开关时，这几个字不会被插件拦截。支持视频（BV/av）、专栏、动态与番剧；收藏夹、合集、UP 主主页等没有正文可总结的内容会明确提示不支持。
 
 ### 语音转写安装
 
@@ -128,7 +129,7 @@ pip install -r requirements-voice.txt
 | `视频下载查询` | 查看当前任务状态的别名 |
 | `视频下载 取消` | 取消排队中或下载中的任务 |
 
-命令中带空格和不带空格的写法都可以识别（例如 `视频下载取消` 同样有效）。如果下载校验失败（分 P 不存在、超过时长上限、未配置妖狐 Key 等），编号不会被作废，修正命令后可以直接重试。
+命令中带空格和不带空格的写法都可以识别（例如 `视频下载取消` 同样有效）。如果下载校验失败（分 P 不存在、超过时长上限、未配置妖狐 Key 等），编号不会被作废，修正命令后可以直接重试。下载完成后会回复文件大小与用时；同一会话的多条链接各有独立编号，互不覆盖。
 
 如果视频没有达到下载条件，默认不会在卡片中显示无效下载提示。这个行为由 `hide_download_hint_when_unavailable` 控制。
 
@@ -172,12 +173,16 @@ pip install -r requirements-voice.txt
 - `live_end_template`：下播提醒文案，占位符同上（下播时没有主播昵称，`{up_name}` 为空）。
 - 占位符写错（如 `{tittle}`）时会自动退回内置文案，不会因为配置笔误而丢掉提醒。
 - `live_notify_at_all`：开启后每次开播、下播提醒都会 @全体成员，默认关闭；仅在支持 @全体成员 的平台生效，且机器人需有相应权限，否则可能发送失败。
+- `live_mention`：填写要提醒的 QQ 号（多个用英文逗号分隔），提醒时会 @ 这些成员；已开启 `live_notify_at_all` 时该项不生效。
+- `live_quiet_hours`：静默时段，如 `23-7`（23:00 到次日 07:00）。该时段内开播/下播都不推送提醒，避免半夜刷屏；留空或格式错误视为关闭。
 
-## 番剧、UP 主、收藏夹与多链接
+## 番剧、UP 主、收藏夹、合集与多链接
 
 - 番剧：`bilibili.com/bangumi/play/ep...`、`ss...` 链接（以及对应的短链分享）会生成番剧卡片，展示地区、集数、进度、简介与追番/播放统计。
-- UP 主主页：`space.bilibili.com/{uid}`（以及 `/video`、`/dynamic` 子页）会生成用户名片，展示昵称、认证、等级、粉丝、关注、投稿数、获赞数与个人签名。带 BV 号的空间链接仍按视频解析；合集、相册等没有稳定含义的空间子页仍然忽略。
-- 收藏夹：`space.bilibili.com/{uid}/favlist?fid=...` 会生成收藏夹卡片，展示标题、创建者、简介、内容总数与前 20 条收藏内容。
+- UP 主主页：`space.bilibili.com/{uid}`（以及 `/video`、`/dynamic` 子页）会生成用户名片，展示昵称、认证、等级、粉丝、关注、投稿数、获赞数与个人签名。带 BV 号的空间链接仍按视频解析；相册等没有稳定含义的空间子页仍然忽略。
+- 收藏夹：`space.bilibili.com/{uid}/favlist?fid=...`、`bilibili.com/medialist/play/ml...` 会生成收藏夹卡片，展示标题、创建者、简介、内容总数与前 20 条收藏内容。
+- 合集：`space.bilibili.com/{uid}/channel/collectiondetail?sid=...`、`/{uid}/channel/seriesdetail?sid=...`、`bilibili.com/list/{uid}?sid=...` 会生成合集卡片，展示合集标题、UP 主、简介、视频总数与前 20 个视频。
+- 分 P：视频链接带 `?p=N` 时，卡片会在分 P 列表中高亮“当前 P”，下载命令也默认指向该分 P（可在命令末尾改成其它 P）。
 - 多链接：一条消息里出现多个 B 站链接时按出现顺序逐个解析，最多 `max_links_per_message`（默认 3，上限 5）个；超出的条数会明确提示，不会静默丢弃。
 
 ## 配置速查
@@ -192,13 +197,15 @@ pip install -r requirements-voice.txt
 
 ### AI 总结
 
-- `enable_ai_summary`：总开关（视频/专栏/动态），默认关闭。
+- `enable_ai_summary`：总开关（视频/专栏/动态/番剧），默认关闭。
 - `summary_provider_id`：留空跟随当前会话模型。
 - `summary_max_chars`：总结输出长度，默认 320。
 - `subtitle_max_chars`：送入模型的字幕上限，默认 12000。
 - `subtitle_page_limit`：读取的分 P 数，默认 3，填 0 读取全部。
 - `summary_fallback_to_metadata`：没有字幕时是否退回标题/简介，默认关闭。
 - `summary_cache_seconds`：概要缓存秒数，默认 86400（1 天），填 0 关闭。
+- `summary_material_max_chars`：送入模型的正文/字幕长度上限，默认 12000，防止长文撑大提示词。
+- `summary_prompt_extra`：追加到内置总结提示词的自定义要求（如“用一句话概括”），默认空。
 - `enable_manual_summary`：是否启用“视频总结”命令，默认关闭。
 - `manual_summary_keyword`：手动总结命令前缀，默认“视频总结”，留空关闭。
 - `bilibili_sessdata`：可选的 B 站 Cookie `SESSDATA`，只用于 B 站字幕请求。
@@ -220,6 +227,8 @@ pip install -r requirements-voice.txt
 - `live_notify_at_all`：开播/下播提醒是否 @全体成员，默认关闭。
 - `live_start_template`：开播提醒自定义文案，留空使用内置文案。
 - `live_end_template`：下播提醒自定义文案，留空使用内置文案。
+- `live_quiet_hours`：提醒静默时段，如 `23-7`；留空或格式错误视为关闭。
+- `live_mention`：提醒时 @ 指定 QQ 号，多个用英文逗号分隔，默认空。
 - `live_monitor_interval_seconds`：开播轮询间隔，默认 60 秒，可填 30-600。
 - `live_cache_seconds`：直播信息与卡片缓存秒数，默认 60；直播状态变化快，不建议调太大，填 0 关闭。
 
@@ -227,7 +236,7 @@ pip install -r requirements-voice.txt
 
 - `yaohud_api_key`：下载或语音转写所需的妖狐 API Key。
 - `enable_video_download`：下载总开关，默认关闭。
-- `video_download_auto_send`：解析后自动下载并发送 P1，默认关闭；开启后不显示下载编号，仍会经过全部下载限制。
+- `video_download_auto_send`：解析后自动下载并发送该分 P（链接带 `?p=N` 时发送第 N P，否则 P1），默认关闭；开启后不显示下载编号，仍会经过全部下载限制。
 - `hide_download_hint_when_unavailable`：不满足条件时隐藏下载提示，默认开启。
 - `video_download_permission`：`all`、`admin` 或 `allowlist`。
 - `video_download_allowlist`：白名单用户 ID，英文逗号分隔。
@@ -265,7 +274,11 @@ pip install -r requirements-voice.txt
 
 ### 开播/下播提醒没有触发
 
-确认 `enable_live_monitor`（开播）或 `enable_live_end_notify`（下播）至少开启了一个，且命令使用的是真实房间号（短号会自动换算）。插件只通知状态变化：重启后已在播的直播间要等下次下播再开播才会提醒开播，同理一直未开播的直播间也不会误报下播。
+确认 `enable_live_monitor`（开播）或 `enable_live_end_notify`（下播）至少开启了一个，且命令使用的是真实房间号（短号会自动换算）。插件只通知状态变化：重启后已在播的直播间要等下次下播再开播才会提醒开播，同理一直未开播的直播间也不会误报下播。如果配置了 `live_quiet_hours`，当前时间落在静默时段内也不会推送。
+
+### 合集/收藏夹提示“数据格式无效”或解析失败
+
+合集与收藏夹都依赖 B 站公开接口，需要被分享的内容是公开可见的；私密收藏夹、已删除合集或需要登录才能查看的内容会解析失败。合集链接需同时带 UP 主 UID 与 `sid`（如 `space.bilibili.com/{uid}/channel/collectiondetail?sid=...`）。
 
 ### 如何关闭某个功能
 

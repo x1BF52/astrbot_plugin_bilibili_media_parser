@@ -803,3 +803,72 @@ def favlist_from_api_data(data: dict[str, Any], *, media_id: int = 0) -> FavList
         media_count=max(_as_int(media.get("media_count")), len(items)),
         items=items,
     )
+
+
+@dataclass(slots=True)
+class CollectionInfo:
+    """A UP 主合集 (ugc season) summary with its first page of parts."""
+
+    season_id: int
+    title: str
+    owner_name: str
+    owner_mid: int
+    cover_url: str
+    description: str
+    total: int
+    parts: list[CollectionPart] = field(default_factory=list)
+
+    @property
+    def canonical_url(self) -> str:
+        return (
+            f"https://space.bilibili.com/{self.owner_mid}/channel/collectiondetail"
+            f"?sid={self.season_id}"
+        )
+
+    @property
+    def canonical_id(self) -> str:
+        return f"season{self.season_id}"
+
+
+def collection_from_api_data(
+    data: dict[str, Any], *, season_id: int = 0
+) -> CollectionInfo:
+    """Convert the seasons_archives_list payload into a CollectionInfo."""
+    if not isinstance(data, dict):
+        raise ValueError("合集数据格式无效")
+
+    meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
+    archives = data.get("archives") if isinstance(data.get("archives"), list) else []
+    page = data.get("page") if isinstance(data.get("page"), dict) else {}
+    resolved_season = _as_int(meta.get("season_id")) or season_id
+    title = _as_str(meta.get("title")) or _as_str(meta.get("name"))
+    if not resolved_season or not title:
+        raise ValueError("合集数据缺少 season_id 或标题")
+
+    parts: list[CollectionPart] = []
+    for index, item in enumerate(archives, start=1):
+        if not isinstance(item, dict):
+            continue
+        parts.append(
+            CollectionPart(
+                index=index,
+                title=_as_str(item.get("title")),
+                bvid=_as_str(item.get("bvid")),
+                duration=_as_int(item.get("duration")),
+            )
+        )
+    return CollectionInfo(
+        season_id=resolved_season,
+        title=title,
+        # 合集元数据不带 UP 主昵称，由 api_client 按 mid 补取用户名片后回填。
+        owner_name="",
+        owner_mid=_as_int(meta.get("mid")),
+        cover_url=_as_str(meta.get("cover")),
+        description=_as_str(meta.get("description")),
+        total=max(
+            _as_int(meta.get("total")),
+            _as_int(page.get("total")),
+            len(parts),
+        ),
+        parts=parts,
+    )

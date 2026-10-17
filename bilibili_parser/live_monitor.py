@@ -6,11 +6,15 @@ Kept free of AstrBot imports so it can be unit-tested directly.
 from __future__ import annotations
 
 import json
+import re
 
 # 上限防滥用：单个会话最多订阅数 / 全插件最多订阅对数 / 同一直播间最多推送会话数。
 MAX_PER_UMO = 10
 MAX_TOTAL = 50
 MAX_UMOS_PER_ROOM = 20
+
+# 静默时段写法，如 "23-7"、"0 到 8"；两端相同或空视为关闭。
+_QUIET_HOURS_RE = re.compile(r"^\s*(\d{1,2})\s*(?:[-~到至]|->)\s*(\d{1,2})\s*$")
 
 # 内置提醒文案；占位符 {room_id}/{title}/{up_name}/{url} 可被后台自定义文案覆盖。
 DEFAULT_LIVE_START_TEMPLATE = (
@@ -48,6 +52,32 @@ def render_live_notice(
         except (KeyError, IndexError, ValueError):
             pass
     return default.format(**fields)
+
+
+def parse_quiet_hours(value: str) -> tuple[int, int] | None:
+    """Parse a quiet-hours string like "23-7" into (start_hour, end_hour).
+
+    Returns None for empty input, malformed text, out-of-range hours, or when
+    start equals end (which would otherwise mean a silent 24-hour window).
+    """
+    match = _QUIET_HOURS_RE.match(str(value or ""))
+    if not match:
+        return None
+    start, end = int(match.group(1)), int(match.group(2))
+    if not (0 <= start <= 23 and 0 <= end <= 23) or start == end:
+        return None
+    return start, end
+
+
+def is_quiet_time(hour: int, quiet: tuple[int, int] | None) -> bool:
+    """Return True when ``hour`` falls inside the quiet window (handles wrap)."""
+    if quiet is None:
+        return False
+    start, end = quiet
+    if start < end:
+        return start <= hour < end
+    # 跨天窗口，如 23-7：命中 23、0~6。
+    return hour >= start or hour < end
 
 
 class LiveSubscriptionStore:

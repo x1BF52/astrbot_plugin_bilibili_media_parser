@@ -19,6 +19,7 @@ ReferenceKind = Literal[
     "ss",
     "user",
     "favlist",
+    "season",
     "url",
 ]
 
@@ -48,6 +49,8 @@ _TOKEN_SPLIT_RE = re.compile(
 )
 _UNICODE_ESCAPE_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
 _TRAILING_PUNCTUATION = "。，、；：！？,.!?:;)]}〉》」』】"
+# 视频链接可选的分 P 选择参数，如 video/BV1xx?p=2。
+_PAGE_PARAM_RE = re.compile(r"[?&]p=(\d{1,4})", re.I)
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,6 +58,7 @@ class VideoReference:
     kind: ReferenceKind
     value: str
     source: str = "message"
+    page: int = 1
 
     @property
     def hint_key(self) -> str:
@@ -74,7 +78,22 @@ class VideoReference:
             return f"uid{self.value}"
         if self.kind == "favlist":
             return f"fav{self.value}"
+        if self.kind == "season":
+            return f"season{self.value}"
         return self.value
+
+
+def _page_after(text: str, start: int, *, limit: int = 160) -> int:
+    """Read an optional ``?p=N`` part selector right after a video reference.
+
+    只在匹配位置附近查找，避免一条消息里多个链接时把别处的 p= 值串到当前视频上。
+    """
+    tail = text[start : start + limit]
+    tail = re.split(r"[\s【】「」『』（）　]", tail, maxsplit=1)[0]
+    match = _PAGE_PARAM_RE.search(tail)
+    if not match:
+        return 1
+    return max(int(match.group(1)), 1)
 
 
 def _decode_text(value: str) -> str:
@@ -151,6 +170,13 @@ def _reference_from_uri(
         if uid_match:
             return VideoReference("user", uid_match.group(1), source)
         return None
+    if scheme in {"favlist", "medialist"}:
+        # 收藏夹/合集分享 URI：值可能是 {uid}:{fid}、ml{fid} 或纯 fid，
+        # 取最后一段数字作为收藏夹编号。
+        numbers = re.findall(r"\d{1,20}", value)
+        if numbers:
+            return VideoReference("favlist", numbers[-1], source)
+        return None
     if scheme == "bangumi":
         # bilibili://bangumi/play/ep123、bilibili://bangumi/season/ss456 等。
         ep_match = re.search(r"ep(\d{1,20})", value, re.I)
@@ -187,11 +213,15 @@ def _reference_from_text(value: str, source: str) -> VideoReference | None:
     bvid_match = _BVID_RE.search(text)
     if bvid_match:
         bvid = bvid_match.group(0)
-        return VideoReference("bvid", "BV" + bvid[2:], source)
+        return VideoReference(
+            "bvid", "BV" + bvid[2:], source, _page_after(text, bvid_match.end())
+        )
 
     aid_match = _AID_RE.search(text)
     if aid_match:
-        return VideoReference("aid", aid_match.group(1), source)
+        return VideoReference(
+            "aid", aid_match.group(1), source, _page_after(text, aid_match.end())
+        )
 
     auid_match = _AUID_RE.search(text)
     if auid_match:
@@ -265,30 +295,55 @@ def _reference_from_text(value: str, source: str) -> VideoReference | None:
         query = parsed.query
     except ValueError:
         return None
+
     if host == "space.bilibili.com" or (
         host in {"www.bilibili.com", "m.bilibili.com"}
         and path.startswith("/space/")
     ):
         # space.bilibili.com/{uid}、/{uid}/video（投稿）、/{uid}/dynamic（动态）
         # 都指向同一位 UP 主，统一解析成用户名片；
-        # /{uid}/favlist?fid=123 是收藏夹，有独立含义，单独处理。
-        space_uid_match = re.match(
-            r"(?:/space)?/(\d{1,20})(?:/([A-Za-z]+))?", path
-        )
-        if space_uid_match:
-            uid = space_uid_match.group(1)
-            section = (space_uid_match.group(2) or "").lower()
-            if section == "favlist":
-                fid_match = re.search(r"(?:^|&)fid=(\d{1,20})", query)
-                if fid_match:
+        # /{uid}/favlist?fid=123 是收藏夹；
+        # /{uid}/channel/collectiondetail?sid=456 是合集，两者有独立含义。
+        segments = [part for part in path.split("/") if part]
+        if segments and segments[0].lower() == "space":
+            segments = segments[1:]
+        uid = segments[0] if segments and segments[0].isdigit() else ""
+        section = segments[1].lower() if uid and len(segments) > 1 else ""
+        if uid and section in {"", "video", "dynamic", "index"}:
+            return VideoReference("user", uid, source)
+        if uid and section in {"favlist", "favlistdetail"}:
+            fid_match = re.search(r"(?:^|&)fid=(\d{1,20})", query)
+            if fid_match:
+                return VideoReference(
+                    "favlist", f"{uid}:{fid_match.group(1)}", source
+                )
+            return None
+        if uid and section == "channel" and len(segments) > 2:
+            if segments[2].lower() in {"collectiondetail", "seriesdetail"}:
+                sid_match = re.search(r"(?:^|&)sid=(\d{1,20})", query)
+                if sid_match:
                     return VideoReference(
-                        "favlist", f"{uid}:{fid_match.group(1)}", source
+                        "season", f"{uid}:{sid_match.group(1)}", source
                     )
-                return None
-            if section in {"", "video", "dynamic"}:
-                return VideoReference("user", uid, source)
-        # 其他子页（相册、合集详情、追番等）没有稳定含义，忽略。
+            return None
+        # 其他子页（相册、追番等）没有稳定含义，忽略。
         return None
+
+    if host in {"bilibili.com", "www.bilibili.com", "m.bilibili.com"}:
+        # 新版合集分享：www.bilibili.com/list/{uid}?sid=456。
+        if path.startswith("/list/"):
+            segments = [part for part in path.split("/") if part]
+            uid = segments[1] if len(segments) > 1 and segments[1].isdigit() else ""
+            sid_match = re.search(r"(?:^|&)sid=(\d{1,20})", query)
+            if uid and sid_match:
+                return VideoReference("season", f"{uid}:{sid_match.group(1)}", source)
+            return None
+        # 旧版收藏夹分享：bilibili.com/medialist/play/ml123456。
+        if path.startswith("/medialist/play/"):
+            ml_match = re.search(r"ml(\d{1,20})", path, re.I)
+            if ml_match:
+                return VideoReference("favlist", ml_match.group(1), source)
+            return None
 
     return VideoReference("url", url, source)
 

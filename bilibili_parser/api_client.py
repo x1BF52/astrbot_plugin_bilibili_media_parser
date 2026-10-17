@@ -21,6 +21,7 @@ from .models import (
     AudioInfo,
     BangumiInfo,
     CommentReply,
+    CollectionInfo,
     DynamicInfo,
     FavListInfo,
     FeaturedComment,
@@ -30,6 +31,7 @@ from .models import (
     article_from_api_data,
     audio_from_api_data,
     bangumi_from_api_data,
+    collection_from_api_data,
     dynamic_from_page_state,
     favlist_from_api_data,
     live_from_api_data,
@@ -51,7 +53,7 @@ logger = logging.getLogger(__name__)
 
 # 引用类型全集：短链重定向后可能落在任何一种内容上，都必须接受。
 _TYPED_KINDS = frozenset(
-    {"bvid", "aid", "auid", "article", "live", "dynamic", "ep", "ss", "user", "favlist"}
+    {"bvid", "aid", "auid", "article", "live", "dynamic", "ep", "ss", "user", "favlist", "season"}
 )
 
 
@@ -86,6 +88,8 @@ class ResolvedVideo:
             return f"uid{self.value}"
         if self.kind == "favlist":
             return f"fav{self.value}"
+        if self.kind == "season":
+            return f"season{self.value}"
         return self.value
 
 
@@ -439,6 +443,40 @@ class BilibiliApiClient:
             return favlist_from_api_data(payload, media_id=media_id)
         except ValueError as exc:
             raise BilibiliApiError(str(exc)) from exc
+
+    async def fetch_collection_info(self, resolved: ResolvedVideo) -> CollectionInfo:
+        """Fetch a UP 主合集 (ugc season) summary and its first page of parts."""
+        if resolved.kind != "season":
+            raise BilibiliApiError(
+                f"内部错误：fetch_collection_info 期望 season 类型，实际为 {resolved.kind}"
+            )
+        try:
+            uid_text, season_text = resolved.value.split(":", 1)
+            mid = int(uid_text)
+            season_id = int(season_text)
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise BilibiliApiError(f"合集编号格式无效：{resolved.value}") from exc
+        payload = await self._get_api_json(
+            "/x/polymer/web-space/seasons_archives_list",
+            {
+                "mid": mid,
+                "season_id": season_id,
+                "page_num": 1,
+                "page_size": 30,
+                "sort_reverse": "false",
+            },
+        )
+        try:
+            info = collection_from_api_data(payload, season_id=season_id)
+        except ValueError as exc:
+            raise BilibiliApiError(str(exc)) from exc
+        # 合集元数据不带 UP 主昵称，按 mid 补取一次用户名片。
+        if not info.owner_name and info.owner_mid:
+            card_data = await self._fetch_user_card(info.owner_mid)
+            name = str(card_data.get("name") or "").strip()
+            if name:
+                info = replace(info, owner_name=name)
+        return info
 
     async def fetch_audio_play_url(self, au_id: int, *, quality: int = 1) -> str:
         """Resolve one trusted audio stream URL for an AU id (no login required)."""

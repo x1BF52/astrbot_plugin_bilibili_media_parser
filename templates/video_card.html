@@ -188,6 +188,11 @@
     }
     .part-item + .part-item { border-top: 1px solid #eceef0; }
     .part-item:nth-child(odd) { background: #f6f7f8; }
+    /* 链接带 ?p=N 时高亮当前分 P，方便确认解析的是哪一集。 */
+    .part-item.part-current {
+      background: #fff0f5;
+      box-shadow: inset 3px 0 0 #fb7299;
+    }
     .part-index {
       flex: 0 0 auto;
       min-width: 34px;
@@ -299,11 +304,11 @@
       {% if parts %}
       <section class="section">
         <div class="section-title">分 P 列表
-          <span class="source">共 {{ page_count }} P{% if parts_more != "0" %}，显示前 {{ parts | length }} P{% endif %}</span>
+          <span class="source">共 {{ page_count }} P{% if parts_more != "0" %}，显示前 {{ parts | length }} P{% endif %}{% if current_page != "1" %}，当前 P{{ current_page }}{% endif %}</span>
         </div>
         <ol class="part-list">
           {% for part in parts %}
-          <li class="part-item">
+          <li class="part-item{% if part.index == current_page %} part-current{% endif %}">
             <span class="part-index">P{{ part.index }}</span>
             <span class="part-title">{{ part.title | safe }}</span>
             <span class="part-duration">{{ part.duration }}</span>

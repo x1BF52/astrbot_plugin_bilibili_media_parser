@@ -10,6 +10,7 @@ import asyncio
 import os
 import time
 import unittest
+from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -339,6 +340,44 @@ class CardRenderingTests(unittest.TestCase):
         self.assertIn("收藏夹标题", html)
         self.assertIn("视频一", html)
 
+    def test_collection_renders_a_card(self):
+        collection = MODELS.collection_from_api_data(
+            {
+                "meta": {
+                    "season_id": 4523,
+                    "mid": 521722088,
+                    "title": "合集标题",
+                    "cover": "https://i0.hdslb.com/bfs/archive/cover.jpg",
+                    "description": "合集简介",
+                    "total": 175,
+                },
+                "archives": [
+                    {"bvid": "BV1", "title": "第1集", "duration": 184},
+                    {"bvid": "BV2", "title": "第2集", "duration": 190},
+                ],
+                "page": {"total": 175},
+            },
+            season_id=4523,
+        )
+        html = self.render_content("season", collection)
+        self.assertIn("B站合集解析", html)
+        self.assertIn("合集标题", html)
+        self.assertIn("第1集", html)
+
+    def test_video_card_marks_the_current_part(self):
+        video = MODELS.video_from_view_data(VIEW_DATA)
+        path = asyncio.run(self.plugin._render_card(video, 2))
+        html = Path(path).read_text(encoding="utf-8")
+        self.assertIn("当前 P2", html)
+        self.assertIn('class="part-item part-current"', html)
+
+    def test_single_page_video_has_no_current_part_marker(self):
+        video = MODELS.video_from_view_data(SINGLE_PAGE_VIEW_DATA)
+        path = asyncio.run(self.plugin._render_card(video))
+        html = Path(path).read_text(encoding="utf-8")
+        # 单 P 视频不渲染分 P 列表，也就不会有高亮标记。
+        self.assertNotIn('class="part-item part-current"', html)
+
 
 class SummaryTests(unittest.TestCase):
     def setUp(self):
@@ -598,6 +637,185 @@ class LiveNoticeTests(unittest.TestCase):
 
 async def _collect(generator) -> list:
     return [item async for item in generator]
+
+
+class MultiLinkDownloadCodeTests(unittest.TestCase):
+    def test_each_links_code_stays_valid(self):
+        async def run():
+            plugin = make_plugin(
+                enable_video_download=True,
+                video_download_cooldown_seconds=0,
+                video_download_daily_limit=0,
+            )
+            event = FakeEvent()
+            video_a = MODELS.video_from_view_data(VIEW_DATA)
+            video_b = MODELS.video_from_view_data(
+                {**VIEW_DATA, "bvid": "BV1xx411c7mE", "aid": 170002}
+            )
+            code_a = await plugin._remember_download(event, video_a)
+            code_b = await plugin._remember_download(event, video_b)
+            self.assertNotEqual(code_a, code_b)
+            # 两个链接的编号必须同时存在，而不是后者覆盖前者。
+            self.assertEqual(len(plugin._pending_downloads), 2)
+
+            pending_b, job_b, err_b = await plugin._claim_download(
+                event, PLUGIN.DownloadCommand(code_b)
+            )
+            self.assertEqual(err_b, "")
+            self.assertIsNotNone(job_b)
+            self.assertEqual(pending_b.video.bvid, "BV1xx411c7mE")
+
+            # 已有一个任务排队，但第一个编号本身仍被识别为有效编号。
+            _p, _j, err_a = await plugin._claim_download(
+                event, PLUGIN.DownloadCommand(code_a)
+            )
+            self.assertIn("已有下载任务", err_a)
+            return plugin
+
+        asyncio.run(run())
+
+    def test_wrong_code_is_reported_as_incorrect(self):
+        async def run():
+            plugin = make_plugin(enable_video_download=True)
+            event = FakeEvent()
+            video = MODELS.video_from_view_data(VIEW_DATA)
+            await plugin._remember_download(event, video)
+            # "000000" 以 0 开头，永远不可能是生成的 6 位编号。
+            _p, _j, err = await plugin._claim_download(
+                event, PLUGIN.DownloadCommand("000000")
+            )
+            self.assertIn("编号不正确", err)
+            return plugin
+
+        asyncio.run(run())
+
+    def test_missing_code_reports_expired(self):
+        async def run():
+            plugin = make_plugin(enable_video_download=True)
+            event = FakeEvent()
+            _p, _j, err = await plugin._claim_download(
+                event, PLUGIN.DownloadCommand("123456")
+            )
+            self.assertIn("已失效", err)
+            return plugin
+
+        asyncio.run(run())
+
+
+class DownloadCommandFormatTests(unittest.TestCase):
+    def test_command_defaults_to_the_referenced_part(self):
+        plugin = make_plugin(enable_video_download=True)
+        video = MODELS.video_from_view_data(VIEW_DATA)
+        self.assertEqual(
+            plugin._format_download_command("123456", video, 2),
+            "视频下载 123456 P2",
+        )
+        self.assertEqual(
+            plugin._format_download_command("123456", video), "视频下载 123456 P1"
+        )
+
+    def test_single_page_video_omits_part_suffix(self):
+        plugin = make_plugin(enable_video_download=True)
+        video = MODELS.video_from_view_data(SINGLE_PAGE_VIEW_DATA)
+        self.assertEqual(
+            plugin._format_download_command("123456", video, 3), "视频下载 123456"
+        )
+
+
+class ContentManualSummaryTests(unittest.TestCase):
+    def test_manual_summary_supports_article(self):
+        plugin = make_plugin(enable_manual_summary=True)
+        article = MODELS.article_from_api_data(ARTICLE_DATA)
+
+        async def fake_resolve(reference):
+            return PLUGIN.ResolvedVideo("article", reference.value)
+
+        async def fake_content_info(_resolved):
+            return article
+
+        plugin._client.resolve_reference = fake_resolve
+        plugin._get_content_info = fake_content_info
+
+        event = FakeEvent()
+        asyncio.run(
+            _drain(
+                plugin._handle_manual_summary(
+                    event, "https://www.bilibili.com/read/cv300010"
+                )
+            )
+        )
+        text = "\n".join(item[1] for item in event.results)
+        self.assertIn("【B站专栏概要】测试专栏", text)
+        self.assertIn("这是模型生成的概要", text)
+
+    def test_manual_summary_rejects_unsupported_kind(self):
+        plugin = make_plugin(enable_manual_summary=True)
+        favlist = MODELS.favlist_from_api_data(
+            {"media": {"id": 1, "title": "收藏夹"}}, media_id=1
+        )
+
+        async def fake_resolve(reference):
+            return PLUGIN.ResolvedVideo("favlist", reference.value)
+
+        async def fake_content_info(_resolved):
+            return favlist
+
+        plugin._client.resolve_reference = fake_resolve
+        plugin._get_content_info = fake_content_info
+
+        event = FakeEvent()
+        asyncio.run(
+            _drain(
+                plugin._handle_manual_summary(
+                    event, "space.bilibili.com/1/favlist?fid=1"
+                )
+            )
+        )
+        text = "\n".join(item[1] for item in event.results)
+        self.assertIn("暂不支持收藏夹", text)
+
+
+class LiveNoticeExtraTests(unittest.TestCase):
+    def test_live_end_notice_mentions_configured_members(self):
+        async def run():
+            plugin = make_plugin(
+                enable_live_monitor=True, live_mention="10001, 10002"
+            )
+            store = PLUGIN.LiveSubscriptionStore()
+            store.add(5440, "fake:GroupMessage:1")
+            await plugin._notify_live_end(store, 5440, "标题")
+            plugin._live_monitor_task.cancel()
+            try:
+                await plugin._live_monitor_task
+            except asyncio.CancelledError:
+                pass
+            return plugin
+
+        plugin = asyncio.run(run())
+        _umo, chain = plugin.context.sent[0]
+        self.assertEqual([part.type for part in chain], ["at", "at", "plain"])
+        mentions = [part.qq for part in chain if part.type == "at"]
+        self.assertEqual(mentions, ["10001", "10002"])
+
+    def test_live_notice_is_skipped_during_quiet_hours(self):
+        async def run():
+            hour = datetime.now().hour
+            window = f"{hour}-{(hour + 1) % 24}"
+            plugin = make_plugin(
+                enable_live_monitor=True, live_quiet_hours=window
+            )
+            store = PLUGIN.LiveSubscriptionStore()
+            store.add(5440, "fake:GroupMessage:1")
+            await plugin._notify_live_end(store, 5440, "标题")
+            plugin._live_monitor_task.cancel()
+            try:
+                await plugin._live_monitor_task
+            except asyncio.CancelledError:
+                pass
+            return plugin
+
+        plugin = asyncio.run(run())
+        self.assertEqual(plugin.context.sent, [])
 
 
 if __name__ == "__main__":

@@ -5,6 +5,7 @@ from bilibili_parser.models import (
     article_from_api_data,
     audio_from_api_data,
     bangumi_from_api_data,
+    collection_from_api_data,
     dynamic_from_page_state,
     favlist_from_api_data,
     live_from_api_data,
@@ -15,6 +16,8 @@ from bilibili_parser.renderer import (
     build_bangumi_card_context,
     build_bangumi_text_fallback,
     build_card_context,
+    build_collection_card_context,
+    build_collection_text_fallback,
     build_dynamic_card_context,
     build_favlist_card_context,
     build_favlist_text_fallback,
@@ -673,6 +676,52 @@ class ModelsAndRendererTests(unittest.TestCase):
         context = build_bangumi_card_context(bangumi)
         self.assertEqual(context["ai_summary"], "模型生成的番剧概要")
         self.assertEqual(context["summary_source"], "番剧简介")
+
+    def test_collection_maps_api_payload_and_card_context(self):
+        payload = {
+            "meta": {
+                "season_id": 4523,
+                "mid": 521722088,
+                "title": "英雄联盟剧情解说",
+                "cover": "https://i0.hdslb.com/bfs/archive/cover.jpg",
+                "description": "合集简介",
+                "total": 175,
+            },
+            "archives": [
+                {"bvid": "BV1", "title": "第1集", "duration": 184},
+                {"bvid": "BV2", "title": "第2集", "duration": 190},
+            ],
+            "page": {"total": 175},
+        }
+        collection = collection_from_api_data(payload, season_id=4523)
+        self.assertEqual(collection.title, "英雄联盟剧情解说")
+        self.assertEqual(collection.owner_mid, 521722088)
+        self.assertEqual(collection.total, 175)
+        self.assertEqual([part.bvid for part in collection.parts], ["BV1", "BV2"])
+        self.assertEqual(collection.canonical_id, "season4523")
+        self.assertIn("sid=4523", collection.canonical_url)
+
+        context = build_collection_card_context(collection)
+        self.assertEqual(context["content_id"], "season4523")
+        self.assertEqual(context["title"], "英雄联盟剧情解说")
+        sections = {item["title"]: item["text"] for item in context["extra_sections"]}
+        self.assertIn("第1集", sections["合集内容"])
+        self.assertIn("共 175 个视频", sections["提示"])
+
+        text = build_collection_text_fallback(collection)
+        self.assertIn("英雄联盟剧情解说", text)
+        self.assertIn("第2集", text)
+
+    def test_collection_rejects_payload_without_title(self):
+        with self.assertRaises(ValueError):
+            collection_from_api_data({"meta": {"season_id": 4523}}, season_id=4523)
+
+    def test_card_context_carries_current_page(self):
+        video = video_from_view_data(VIEW_DATA)
+        self.assertEqual(build_card_context(video)["current_page"], "1")
+        self.assertEqual(build_card_context(video, current_page=2)["current_page"], "2")
+        # 分 P 越界时收敛到 1，避免卡片提示一个不存在的 P。
+        self.assertEqual(build_card_context(video, current_page=0)["current_page"], "1")
 
 
 if __name__ == "__main__":

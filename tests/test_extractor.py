@@ -175,14 +175,66 @@ class ExtractorTests(unittest.TestCase):
         )
 
     def test_ignores_space_subpage_without_content_id(self):
-        # 空间主页的其他子页（合集、相册等）没有稳定含义，仍然忽略；
-        # 带 BV 的 space 链接由更早的分支命中，不受这里影响。
+        # 空间主页中仍无稳定含义的子页（相册等）继续忽略；
+        # 合集子页 /channel/collectiondetail?sid= 已在下方单独测试。
         for url in (
-            "https://space.bilibili.com/13157457/channel/collectiondetail?sid=1",
+            "https://space.bilibili.com/13157457/album",
             "https://space.bilibili.com/",
+            "https://space.bilibili.com/13157457/channel/collectiondetail",
         ):
             with self.subTest(url=url):
                 self.assertIsNone(extract_video_reference(url))
+
+    def test_extracts_season_from_space_and_list_urls(self):
+        cases = {
+            "https://space.bilibili.com/521722088/channel/collectiondetail?sid=4523": (
+                "season",
+                "521722088:4523",
+            ),
+            "https://space.bilibili.com/521722088/channel/seriesdetail?sid=4523": (
+                "season",
+                "521722088:4523",
+            ),
+            "https://www.bilibili.com/list/521722088?sid=4523&oid=1": (
+                "season",
+                "521722088:4523",
+            ),
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                result = extract_video_reference(text)
+                self.assertEqual((result.kind, result.value), expected)
+
+    def test_extracts_favlist_from_medialist_url_and_uri(self):
+        cases = {
+            "https://www.bilibili.com/medialist/play/ml123456": ("favlist", "123456"),
+            "bilibili://favlist/13157457:123456": ("favlist", "123456"),
+            "bilibili://medialist/play/ml123456": ("favlist", "123456"),
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                result = extract_video_reference(text)
+                self.assertEqual((result.kind, result.value), expected)
+
+    def test_extracts_part_selector_from_video_url(self):
+        cases = {
+            "https://www.bilibili.com/video/BV1xx411c7mD?p=3": 3,
+            "https://www.bilibili.com/video/BV1xx411c7mD": 1,
+            "https://www.bilibili.com/video/av170001?p=2": 2,
+        }
+        for text, expected_page in cases.items():
+            with self.subTest(text=text):
+                result = extract_video_reference(text)
+                self.assertEqual(result.page, expected_page)
+
+    def test_part_selector_does_not_leak_across_links(self):
+        # 一条消息里两个链接，后一个链接的 p= 不能串到前一个视频上。
+        references = extract_video_references(
+            "https://www.bilibili.com/video/BV1xx411c7mD "
+            "https://www.bilibili.com/video/BV1xx411c7mE?p=4"
+        )
+        self.assertEqual(references[0].page, 1)
+        self.assertEqual(references[1].page, 4)
 
     def test_extracts_bangumi_uri(self):
         cases = {

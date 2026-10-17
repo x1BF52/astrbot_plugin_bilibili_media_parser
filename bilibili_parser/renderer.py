@@ -10,6 +10,7 @@ from .models import (
     ArticleInfo,
     AudioInfo,
     BangumiInfo,
+    CollectionInfo,
     DynamicInfo,
     FavListInfo,
     LiveInfo,
@@ -58,6 +59,7 @@ def build_card_context(
     avatar_src: str = "",
     comment_avatar_srcs: Mapping[str, str] | None = None,
     qr_src: str = "",
+    current_page: int = 1,
 ) -> dict[str, Any]:
     published = (
         datetime.fromtimestamp(video.published_at).strftime("%Y-%m-%d %H:%M")
@@ -141,6 +143,7 @@ def build_card_context(
         "featured_comments": comment_contexts,
         "parts": parts,
         "parts_more": str(parts_more),
+        "current_page": str(max(int(current_page or 1), 1)),
         "collection_title": _escape(video.collection_title),
         "collection_parts": collection_parts,
         "collection_more": str(collection_more),
@@ -597,6 +600,62 @@ def build_favlist_text_fallback(favlist: FavListInfo) -> str:
     if favlist.description:
         lines.extend(["简介：", _truncate(favlist.description, 240)])
     lines.append(favlist.canonical_url)
+    return "\n".join(lines)
+
+
+def build_collection_card_context(
+    collection: CollectionInfo,
+    *,
+    cover_src: str = "",
+    avatar_src: str = "",
+    qr_src: str = "",
+    has_cover: bool = True,
+) -> dict[str, Any]:
+    item_limit = 20
+    shown = collection.parts[:item_limit]
+    lines = [
+        f"{index}. {_truncate(part.title, 40) or '（未命名）'}"
+        + (f"　{format_duration(part.duration)}" if part.duration else "")
+        for index, part in enumerate(shown, start=1)
+    ]
+    extra_sections: list[tuple[str, str]] = []
+    if lines:
+        extra_sections.append(("合集内容", "\n".join(lines)))
+    more = max(collection.total - len(shown), 0)
+    if more:
+        extra_sections.append(
+            ("提示", f"本页仅展示前 {len(shown)} 个，共 {collection.total} 个视频。")
+        )
+    return _content_card_context(
+        brand_sub="B站合集解析",
+        content_type="合集",
+        title=collection.title,
+        author_name=collection.owner_name or "未知 UP 主",
+        author_meta=f"UID {collection.owner_mid}",
+        avatar_src=avatar_src,
+        meta_items=[("视频数", f"{collection.total} 个")],
+        cover_src=cover_src,
+        body_title="合集简介",
+        body_text=_truncate(collection.description, 520) or "这个合集还没有简介。",
+        tags=[],
+        stats=[("视频", collection.total)],
+        content_id=collection.canonical_id,
+        canonical_url=collection.canonical_url,
+        qr_src=qr_src,
+        extra_sections=extra_sections,
+        has_cover=has_cover,
+    )
+
+
+def build_collection_text_fallback(collection: CollectionInfo) -> str:
+    lines = [
+        f"【B站合集】{collection.title}",
+        f"UP主：{collection.owner_name or '未知'}  |  视频数：{collection.total}",
+    ]
+    for index, part in enumerate(collection.parts[:20], start=1):
+        duration = f"　{format_duration(part.duration)}" if part.duration else ""
+        lines.append(f"{index}. {part.title}{duration}")
+    lines.append(collection.canonical_url)
     return "\n".join(lines)
 
 
