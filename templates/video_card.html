@@ -296,10 +296,12 @@
       </section>
       {% endif %}
 
+      {% if description %}
       <section class="section">
         <div class="section-title">视频简介</div>
         <div class="copy">{{ description | safe }}</div>
       </section>
+      {% endif %}
 
       {% if parts %}
       <section class="section">

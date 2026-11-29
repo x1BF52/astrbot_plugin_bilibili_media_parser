@@ -163,6 +163,22 @@ class CardRenderingTests(unittest.TestCase):
         html = Path(path).read_text(encoding="utf-8")
         self.assertNotIn('class="part-item part-current"', html)
 
+    def test_video_card_hides_empty_or_dash_description_section(self):
+        for desc in ("", "-", "x"):
+            with self.subTest(desc=desc):
+                self.plugin._card_cache.clear()
+                video = MODELS.video_from_view_data({**SINGLE_PAGE_VIEW_DATA, "desc": desc})
+                path = asyncio.run(self.plugin._render_card(video))
+                html = Path(path).read_text(encoding="utf-8")
+                self.assertNotIn("视频简介", html)
+
+        self.plugin._card_cache.clear()
+        video = MODELS.video_from_view_data({**SINGLE_PAGE_VIEW_DATA, "desc": "完整简介"})
+        path = asyncio.run(self.plugin._render_card(video))
+        html = Path(path).read_text(encoding="utf-8")
+        self.assertIn("视频简介", html)
+        self.assertIn("完整简介", html)
+
 
 class SummaryTests(unittest.TestCase):
     def setUp(self):

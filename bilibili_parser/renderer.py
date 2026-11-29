@@ -43,6 +43,14 @@ def _truncate(value: str, length: int) -> str:
     return normalized[: max(length - 1, 0)].rstrip() + "…"
 
 
+def _has_meaningful_description(value: str) -> bool:
+    """Return True only when the description has >1 char and isn't just dashes/punctuation."""
+    stripped = str(value or "").strip()
+    if len(stripped) <= 1:
+        return False
+    return bool(set(stripped) - set("-—_~·.。 \t\r\n"))
+
+
 def _format_timestamp(ts: int) -> str:
     if not ts:
         return "未知时间"
@@ -63,7 +71,11 @@ def build_card_context(
 ) -> dict[str, Any]:
     published = _format_timestamp(video.published_at)
     stats = video.stats
-    description = _truncate(video.description, 520) or "UP 主暂未填写视频简介。"
+    description = (
+        _truncate(video.description, 520)
+        if _has_meaningful_description(video.description)
+        else ""
+    )
     summary = _truncate(video.summary, 700)
     comment_avatar_srcs = comment_avatar_srcs or {}
     part_limit = 10
@@ -151,7 +163,7 @@ def build_text_fallback(video: VideoInfo) -> str:
     ]
     if video.summary:
         lines.extend([f"AI概要（{video.summary_source}）：", _truncate(video.summary, 700)])
-    elif video.description:
+    elif _has_meaningful_description(video.description):
         lines.extend(["简介：", _truncate(video.description, 360)])
     for comment in video.featured_comments:
         lines.extend([f"前排评论 · {comment.author_name}：", _truncate(comment.content, 240)])

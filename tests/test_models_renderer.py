@@ -163,6 +163,19 @@ class ModelsAndRendererTests(unittest.TestCase):
         self.assertEqual(build_card_context(video, current_page=2)["current_page"], "2")
         self.assertEqual(build_card_context(video, current_page=0)["current_page"], "1")
 
+    def test_empty_or_short_description_is_omitted(self):
+        for raw_desc in ("", "   ", "-", "a", "---"):
+            with self.subTest(desc=raw_desc):
+                video = video_from_view_data({**VIEW_DATA, "desc": raw_desc})
+                context = build_card_context(video)
+                self.assertEqual(context["description"], "")
+                text = build_text_fallback(video)
+                self.assertNotIn("简介：", text)
+
+        normal_video = video_from_view_data({**VIEW_DATA, "desc": "正常简介"})
+        self.assertEqual(build_card_context(normal_video)["description"], "正常简介")
+        self.assertIn("简介：", build_text_fallback(normal_video))
+
 
 if __name__ == "__main__":
     unittest.main()
