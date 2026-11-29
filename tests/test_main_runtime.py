@@ -326,7 +326,30 @@ class MessageHandlingTests(unittest.TestCase):
         self.assertEqual(yielded, [])
         self.assertEqual(event.results, [])
         self.assertEqual(len(event.direct_sent), 1)
-        self.assertIn("https://www.bilibili.com/video/BV1xx411c7mD", event.direct_sent[0][0].text)
+        self.assertIn("测试视频标题", event.direct_sent[0][0].text)
+        self.assertNotIn("https://www.bilibili.com/video/", event.direct_sent[0][0].text)
+
+    def test_send_video_url_toggle(self):
+        async def run(send_url: bool):
+            plugin = make_plugin(
+                render_mode="text",
+                send_video_url=send_url,
+                duplicate_window_seconds=0,
+            )
+
+            async def fake_fetch(_resolved):
+                return MODELS.video_from_view_data(VIEW_DATA)
+
+            plugin._client.fetch_video_info = fake_fetch
+            event = FakeEvent("https://www.bilibili.com/video/BV1xx411c7mD")
+            yielded = [r async for r in plugin.on_message(event)]
+            await plugin.terminate()
+            return yielded
+
+        without_url = asyncio.run(run(False))
+        with_url = asyncio.run(run(True))
+        self.assertNotIn("https://www.bilibili.com/video/", without_url[0])
+        self.assertIn("https://www.bilibili.com/video/BV1xx411c7mD", with_url[0])
 
     def test_default_uses_official_reply_pipeline(self):
         async def run():

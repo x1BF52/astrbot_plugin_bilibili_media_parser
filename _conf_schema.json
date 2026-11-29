@@ -49,6 +49,12 @@
     "hint": "默认关闭。开启后将直接调用 event.send 发送卡片和视频链接，跳过 AstrBot 的回复装饰流程（即使后台开启了“回复引用消息”或“@回复”也不会引用原消息）。",
     "default": false
   },
+  "send_video_url": {
+    "type": "bool",
+    "description": "【基础】附带发送 B 站视频源链接",
+    "hint": "默认关闭。开启后会在视频卡片或概要消息中附带发送“B站视频源链接：https://www.bilibili.com/video/...”；QQ 官方机器人若因含 URL 被拦截建议保持关闭。",
+    "default": false
+  },
   "show_error_message": {
     "type": "bool",
     "description": "【基础】解析失败时发送提示",

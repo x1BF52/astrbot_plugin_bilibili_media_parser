@@ -72,6 +72,7 @@ class ConfigSchemaTests(unittest.TestCase):
             "max_links_per_message": 3,
             "enable_qq_card_title_search": True,
             "bypass_astrbot_reply": False,
+            "send_video_url": False,
             "enable_ai_summary": True,
             "enable_manual_summary": False,
             "manual_summary_keyword": "视频总结",

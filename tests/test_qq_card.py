@@ -193,7 +193,7 @@ class QQCardRuntimeDispatchTests(unittest.TestCase):
         self.assertEqual(len(called_refs), 1)
         self.assertEqual(called_refs[0].kind, "title_search")
         self.assertEqual(called_refs[0].value, "“做生意的天才”")
-        self.assertTrue(any("https://www.bilibili.com/video/" in r for r in results))
+        self.assertTrue(any("测试视频标题" in r for r in results))
 
     def test_plugin_skips_qq_official_card_when_disabled(self):
         from test_main_runtime import FakeEvent, make_plugin

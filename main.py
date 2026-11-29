@@ -185,6 +185,9 @@ class BilibiliParserPlugin(Star):
     def _bypass_reply_pipeline(self) -> bool:
         return bool(self.config.get("bypass_astrbot_reply", False))
 
+    def _should_send_video_url(self) -> bool:
+        return bool(self.config.get("send_video_url", False))
+
     async def _deliver_plain(self, event: AstrMessageEvent, text: str):
         if self._bypass_reply_pipeline():
             await event.send(MessageChain([Comp.Plain(text)]))
@@ -555,10 +558,10 @@ class BilibiliParserPlugin(Star):
             page = max(min(int(reference.page or 1), video.page_count), 1)
 
             if self.config.get("render_mode", "image_card") == "text":
-                delivered = await self._deliver_plain(
-                    event,
-                    self._with_source_link(build_text_fallback(video), video),
-                )
+                text = build_text_fallback(video)
+                if self._should_send_video_url():
+                    text = self._with_source_link(text, video)
+                delivered = await self._deliver_plain(event, text)
                 if delivered is not None:
                     yield delivered
             else:
@@ -566,20 +569,19 @@ class BilibiliParserPlugin(Star):
                     image_path = await self._render_card(video, page)
                 except Exception:
                     logger.exception("B站视频解析：长图卡片渲染失败，已降级为文本")
-                    delivered = await self._deliver_plain(
-                        event,
-                        self._with_source_link(build_text_fallback(video), video),
-                    )
+                    text = build_text_fallback(video)
+                    if self._should_send_video_url():
+                        text = self._with_source_link(text, video)
+                    delivered = await self._deliver_plain(event, text)
                     if delivered is not None:
                         yield delivered
                 else:
-                    delivered = await self._deliver_chain(
-                        event,
-                        [
-                            Comp.Image.fromFileSystem(image_path),
-                            Comp.Plain(f"B站视频源链接：\n{video.canonical_url}"),
-                        ],
-                    )
+                    chain_items: list[Any] = [Comp.Image.fromFileSystem(image_path)]
+                    if self._should_send_video_url():
+                        chain_items.append(
+                            Comp.Plain(f"B站视频源链接：\n{video.canonical_url}")
+                        )
+                    delivered = await self._deliver_chain(event, chain_items)
                     if delivered is not None:
                         yield delivered
         except BilibiliApiError as exc:
@@ -812,12 +814,13 @@ class BilibiliParserPlugin(Star):
             if delivered is not None:
                 yield delivered
             return
-        delivered = await self._deliver_plain(
-            event,
+        summary_text = (
             f"【B站视频概要】{summarized.title}\n"
-            f"（依据：{summarized.summary_source}）\n{summarized.summary}\n"
-            f"{summarized.canonical_url}",
+            f"（依据：{summarized.summary_source}）\n{summarized.summary}"
         )
+        if self._should_send_video_url():
+            summary_text += f"\n{summarized.canonical_url}"
+        delivered = await self._deliver_plain(event, summary_text)
         if delivered is not None:
             yield delivered
 
