@@ -71,6 +71,7 @@ class ConfigSchemaTests(unittest.TestCase):
         required = {
             "max_links_per_message": 3,
             "enable_qq_card_title_search": True,
+            "bypass_astrbot_reply": False,
             "enable_ai_summary": True,
             "enable_manual_summary": False,
             "manual_summary_keyword": "视频总结",

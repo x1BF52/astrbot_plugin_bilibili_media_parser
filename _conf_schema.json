@@ -43,6 +43,12 @@
     ],
     "default": "image_card"
   },
+  "bypass_astrbot_reply": {
+    "type": "bool",
+    "description": "【基础】绕过官方回复接口（不引用原消息）",
+    "hint": "默认关闭。开启后将直接调用 event.send 发送卡片和视频链接，跳过 AstrBot 的回复装饰流程（即使后台开启了“回复引用消息”或“@回复”也不会引用原消息）。",
+    "default": false
+  },
   "show_error_message": {
     "type": "bool",
     "description": "【基础】解析失败时发送提示",

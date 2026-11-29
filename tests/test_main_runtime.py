@@ -67,6 +67,7 @@ class FakeEvent:
         self.unified_msg_origin = "fake:GroupMessage:1"
         self.stopped = False
         self.results = []
+        self.direct_sent = []
         self.message_obj = type("Obj", (), {"raw_message": message, "message": []})()
 
     def get_messages(self):
@@ -88,6 +89,9 @@ class FakeEvent:
     def chain_result(self, chain):
         self.results.append(("chain", chain))
         return chain
+
+    async def send(self, message):
+        self.direct_sent.append(message)
 
     def stop_event(self):
         self.stopped = True
@@ -278,7 +282,9 @@ class MessageHandlingTests(unittest.TestCase):
     def test_extra_links_are_reported_instead_of_dropped_silently(self):
         plugin = make_plugin(max_links_per_message=1)
 
-        async def fake_handle_video(event, reference):
+        async def fake_handle_video(event, reference, *, state=None):
+            if state is not None:
+                state["handled"] = True
             yield event.plain_result(f"已解析 {reference.value}")
 
         plugin._handle_video = fake_handle_video
@@ -297,6 +303,51 @@ class MessageHandlingTests(unittest.TestCase):
         text = "\n".join(item[1] for item in event.results)
         self.assertIn("只解析了前 1 个", text)
         self.assertIn("剩余 2 个", text)
+
+    def test_bypass_astrbot_reply_sends_directly_via_event_send(self):
+        async def run():
+            plugin = make_plugin(
+                render_mode="text",
+                bypass_astrbot_reply=True,
+                duplicate_window_seconds=0,
+            )
+
+            async def fake_fetch(_resolved):
+                return MODELS.video_from_view_data(VIEW_DATA)
+
+            plugin._client.fetch_video_info = fake_fetch
+            event = FakeEvent("https://www.bilibili.com/video/BV1xx411c7mD")
+            yielded = [r async for r in plugin.on_message(event)]
+            await plugin.terminate()
+            return event, yielded
+
+        event, yielded = asyncio.run(run())
+        self.assertTrue(event.stopped)
+        self.assertEqual(yielded, [])
+        self.assertEqual(event.results, [])
+        self.assertEqual(len(event.direct_sent), 1)
+        self.assertIn("https://www.bilibili.com/video/BV1xx411c7mD", event.direct_sent[0][0].text)
+
+    def test_default_uses_official_reply_pipeline(self):
+        async def run():
+            plugin = make_plugin(
+                render_mode="text",
+                duplicate_window_seconds=0,
+            )
+
+            async def fake_fetch(_resolved):
+                return MODELS.video_from_view_data(VIEW_DATA)
+
+            plugin._client.fetch_video_info = fake_fetch
+            event = FakeEvent("https://www.bilibili.com/video/BV1xx411c7mD")
+            yielded = [r async for r in plugin.on_message(event)]
+            await plugin.terminate()
+            return event, yielded
+
+        event, yielded = asyncio.run(run())
+        self.assertTrue(event.stopped)
+        self.assertEqual(len(yielded), 1)
+        self.assertEqual(event.direct_sent, [])
 
     def test_terminate_deletes_rendered_card_files(self):
         plugin = make_plugin()

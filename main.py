@@ -145,29 +145,57 @@ class BilibiliParserPlugin(Star):
                 return
 
             limit = self._config_int("max_links_per_message", 3, 1, 5)
+            video_state = {"handled": False}
             for reference in references[:limit]:
-                async for result in self._handle_video(event, reference):
-                    handled = True
+                async for result in self._handle_video(
+                    event, reference, state=video_state
+                ):
                     yield result
+            if video_state["handled"]:
+                handled = True
             dropped = len(references) - limit
             if dropped > 0 and handled:
-                yield event.plain_result(
+                notice = (
                     f"这条消息共有 {len(references)} 个 B 站视频链接，"
                     f"按上限只解析了前 {limit} 个，剩余 {dropped} 个请分开发送。"
                 )
+                delivered = await self._deliver_plain(event, notice)
+                if delivered is not None:
+                    yield delivered
         except BilibiliApiError as exc:
             handled = True
             logger.warning(f"B站视频解析失败：{exc}")
             if bool(self.config.get("show_error_message", True)):
-                yield event.plain_result(f"B站视频解析失败：{exc}")
+                delivered = await self._deliver_plain(event, f"B站视频解析失败：{exc}")
+                if delivered is not None:
+                    yield delivered
         except Exception:
             handled = True
             logger.exception("B站视频解析发生未预期错误")
             if bool(self.config.get("show_error_message", True)):
-                yield event.plain_result("B站视频解析失败，请稍后重试。")
+                delivered = await self._deliver_plain(
+                    event, "B站视频解析失败，请稍后重试。"
+                )
+                if delivered is not None:
+                    yield delivered
         finally:
             if handled:
                 event.stop_event()
+
+    def _bypass_reply_pipeline(self) -> bool:
+        return bool(self.config.get("bypass_astrbot_reply", False))
+
+    async def _deliver_plain(self, event: AstrMessageEvent, text: str):
+        if self._bypass_reply_pipeline():
+            await event.send(MessageChain([Comp.Plain(text)]))
+            return None
+        return event.plain_result(text)
+
+    async def _deliver_chain(self, event: AstrMessageEvent, chain: list[Any]):
+        if self._bypass_reply_pipeline():
+            await event.send(MessageChain(chain))
+            return None
+        return event.chain_result(chain)
 
     # ------------------------------------------------------------------
     # B 站扫码登录与 Cookie 自动刷新
@@ -467,7 +495,11 @@ class BilibiliParserPlugin(Star):
     # ------------------------------------------------------------------
 
     async def _handle_video(
-        self, event: AstrMessageEvent, reference: VideoReference
+        self,
+        event: AstrMessageEvent,
+        reference: VideoReference,
+        *,
+        state: dict[str, bool] | None = None,
     ) -> AsyncGenerator:
         """Handle one video reference (BV/AV, short link, or QQ card title)."""
         reserved_scope = ""
@@ -478,11 +510,19 @@ class BilibiliParserPlugin(Star):
             except NonVideoBilibiliError:
                 return
             except BilibiliApiError as exc:
+                if state is not None:
+                    state["handled"] = True
                 logger.warning(f"B站链接解析失败：{exc}")
                 if bool(self.config.get("show_error_message", True)):
-                    yield event.plain_result(f"B站链接解析失败：{exc}")
+                    delivered = await self._deliver_plain(
+                        event, f"B站链接解析失败：{exc}"
+                    )
+                    if delivered is not None:
+                        yield delivered
                 return
 
+            if state is not None:
+                state["handled"] = True
             scope = self._duplicate_scope(event)
             if await self._duplicate_guard.check_and_mark(
                 scope, resolved.canonical_id
@@ -494,7 +534,9 @@ class BilibiliParserPlugin(Star):
                     )
                 ).strip()
                 if notice:
-                    yield event.plain_result(notice)
+                    delivered = await self._deliver_plain(event, notice)
+                    if delivered is not None:
+                        yield delivered
                 return
             reserved_scope = scope
             reserved_video_id = resolved.canonical_id
@@ -513,24 +555,33 @@ class BilibiliParserPlugin(Star):
             page = max(min(int(reference.page or 1), video.page_count), 1)
 
             if self.config.get("render_mode", "image_card") == "text":
-                yield event.plain_result(
-                    self._with_source_link(build_text_fallback(video), video)
+                delivered = await self._deliver_plain(
+                    event,
+                    self._with_source_link(build_text_fallback(video), video),
                 )
+                if delivered is not None:
+                    yield delivered
             else:
                 try:
                     image_path = await self._render_card(video, page)
                 except Exception:
                     logger.exception("B站视频解析：长图卡片渲染失败，已降级为文本")
-                    yield event.plain_result(
-                        self._with_source_link(build_text_fallback(video), video)
+                    delivered = await self._deliver_plain(
+                        event,
+                        self._with_source_link(build_text_fallback(video), video),
                     )
+                    if delivered is not None:
+                        yield delivered
                 else:
-                    yield event.chain_result(
+                    delivered = await self._deliver_chain(
+                        event,
                         [
                             Comp.Image.fromFileSystem(image_path),
                             Comp.Plain(f"B站视频源链接：\n{video.canonical_url}"),
-                        ]
+                        ],
                     )
+                    if delivered is not None:
+                        yield delivered
         except BilibiliApiError as exc:
             if reserved_scope and reserved_video_id:
                 await self._duplicate_guard.forget(
@@ -538,7 +589,9 @@ class BilibiliParserPlugin(Star):
                 )
             logger.warning(f"B站视频解析失败：{exc}")
             if bool(self.config.get("show_error_message", True)):
-                yield event.plain_result(f"B站视频解析失败：{exc}")
+                delivered = await self._deliver_plain(event, f"B站视频解析失败：{exc}")
+                if delivered is not None:
+                    yield delivered
         except Exception:
             if reserved_scope and reserved_video_id:
                 await self._duplicate_guard.forget(
@@ -546,7 +599,11 @@ class BilibiliParserPlugin(Star):
                 )
             logger.exception("B站视频解析发生未预期错误")
             if bool(self.config.get("show_error_message", True)):
-                yield event.plain_result("B站视频解析失败，请稍后重试。")
+                delivered = await self._deliver_plain(
+                    event, "B站视频解析失败，请稍后重试。"
+                )
+                if delivered is not None:
+                    yield delivered
 
     async def _get_video_info(self, resolved: ResolvedVideo) -> VideoInfo:
         ttl = self._config_int("video_cache_seconds", 300, 0, 86400)
@@ -700,25 +757,36 @@ class BilibiliParserPlugin(Star):
         """按需用一次 AI 概要，绕开 enable_ai_summary 的全局开关。"""
         keyword = self._summary_keyword()
         if not target:
-            yield event.plain_result(
-                f"用法：{keyword} <B站视频链接或 BV/av 编号>"
+            delivered = await self._deliver_plain(
+                event, f"用法：{keyword} <B站视频链接或 BV/av 编号>"
             )
+            if delivered is not None:
+                yield delivered
             return
         reference = extract_video_reference(target)
         if reference is None:
-            yield event.plain_result(
+            delivered = await self._deliver_plain(
+                event,
                 f"没有从“{target}”里识别出 B 站视频编号。"
-                f"用法：{keyword} <视频链接或 BV/av 编号>"
+                f"用法：{keyword} <视频链接或 BV/av 编号>",
             )
+            if delivered is not None:
+                yield delivered
             return
         try:
             resolved = await self._client.resolve_reference(reference)
         except NonVideoBilibiliError:
-            yield event.plain_result(f"{keyword} 仅支持 B 站视频内容。")
+            delivered = await self._deliver_plain(
+                event, f"{keyword} 仅支持 B 站视频内容。"
+            )
+            if delivered is not None:
+                yield delivered
             return
         except BilibiliApiError as exc:
             logger.warning(f"B站手动总结：解析失败：{exc}")
-            yield event.plain_result(f"概要生成失败：{exc}")
+            delivered = await self._deliver_plain(event, f"概要生成失败：{exc}")
+            if delivered is not None:
+                yield delivered
             return
 
         async for result in self._reply_video_manual_summary(event, resolved):
@@ -732,18 +800,26 @@ class BilibiliParserPlugin(Star):
             summarized = await self._with_optional_summary(event, video, force=True)
         except BilibiliApiError as exc:
             logger.warning(f"B站视频概要：手动总结失败：{exc}")
-            yield event.plain_result(f"视频概要生成失败：{exc}")
+            delivered = await self._deliver_plain(event, f"视频概要生成失败：{exc}")
+            if delivered is not None:
+                yield delivered
             return
         if not summarized.summary:
-            yield event.plain_result(
-                f"{summarized.canonical_id} 没有生成概要：这个视频没有可用字幕。"
+            delivered = await self._deliver_plain(
+                event,
+                f"{summarized.canonical_id} 没有生成概要：这个视频没有可用字幕。",
             )
+            if delivered is not None:
+                yield delivered
             return
-        yield event.plain_result(
+        delivered = await self._deliver_plain(
+            event,
             f"【B站视频概要】{summarized.title}\n"
             f"（依据：{summarized.summary_source}）\n{summarized.summary}\n"
-            f"{summarized.canonical_url}"
+            f"{summarized.canonical_url}",
         )
+        if delivered is not None:
+            yield delivered
 
     async def _with_featured_comments(self, video: VideoInfo) -> VideoInfo:
         candidate_limit = self._config_int(
