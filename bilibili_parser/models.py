@@ -54,14 +54,6 @@ class VideoPage:
 
 
 @dataclass(slots=True)
-class CollectionPart:
-    index: int
-    title: str
-    bvid: str
-    duration: int
-
-
-@dataclass(slots=True)
 class VideoInfo:
     aid: int
     bvid: str
@@ -81,8 +73,6 @@ class VideoInfo:
     featured_comments: list[FeaturedComment] = field(default_factory=list)
     summary: str = ""
     summary_source: str = ""
-    collection_title: str = ""
-    collection_parts: list[CollectionPart] = field(default_factory=list)
 
     @property
     def canonical_url(self) -> str:
@@ -125,7 +115,6 @@ def video_from_view_data(data: dict[str, Any]) -> VideoInfo:
         for index, page in enumerate(pages, start=1)
         if isinstance(page, dict)
     ]
-    collection_title, collection_parts = _parse_ugc_season(data.get("ugc_season"))
     return VideoInfo(
         aid=aid,
         bvid=bvid,
@@ -150,32 +139,4 @@ def video_from_view_data(data: dict[str, Any]) -> VideoInfo:
             share=_as_int(stat.get("share")),
             like=_as_int(stat.get("like")),
         ),
-        collection_title=collection_title,
-        collection_parts=collection_parts,
     )
-
-
-def _parse_ugc_season(value: Any) -> tuple[str, list[CollectionPart]]:
-    """Flatten the ugc_season (合集) payload into an ordered part list."""
-    if not isinstance(value, dict):
-        return "", []
-    title = _as_str(value.get("title"))
-    sections = value.get("sections") if isinstance(value.get("sections"), list) else []
-    parts: list[CollectionPart] = []
-    for section in sections:
-        if not isinstance(section, dict):
-            continue
-        episodes = section.get("episodes") if isinstance(section.get("episodes"), list) else []
-        for episode in episodes:
-            if not isinstance(episode, dict):
-                continue
-            arc = episode.get("arc") if isinstance(episode.get("arc"), dict) else {}
-            parts.append(
-                CollectionPart(
-                    index=len(parts) + 1,
-                    title=_as_str(episode.get("title")),
-                    bvid=_as_str(episode.get("bvid")),
-                    duration=_as_int(arc.get("duration")),
-                )
-            )
-    return title, parts

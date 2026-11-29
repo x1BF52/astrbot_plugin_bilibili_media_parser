@@ -137,7 +137,7 @@ class ModelsAndRendererTests(unittest.TestCase):
         self.assertEqual(comment["location"], "IP属地：上海")
         self.assertEqual(comment["replies"][0]["location"], "IP属地：北京")
 
-    def test_video_card_context_includes_collection_parts(self):
+    def test_video_card_context_ignores_ugc_season_collection(self):
         data = {
             **VIEW_DATA,
             "ugc_season": {
@@ -153,17 +153,9 @@ class ModelsAndRendererTests(unittest.TestCase):
             },
         }
         video = video_from_view_data(data)
-        self.assertEqual(video.collection_title, "我的合集")
-        self.assertEqual([part.index for part in video.collection_parts], [1, 2])
-        self.assertEqual(video.collection_parts[1].bvid, "BV2")
-
+        self.assertFalse(hasattr(video, "collection_parts"))
         context = build_card_context(video)
-        self.assertEqual(context["collection_title"], "我的合集")
-        self.assertEqual(context["collection_more"], "0")
-        self.assertEqual(
-            [part["title"] for part in context["collection_parts"]],
-            ["第1集", "第2集"],
-        )
+        self.assertNotIn("collection_parts", context)
 
     def test_card_context_carries_current_page(self):
         video = video_from_view_data(VIEW_DATA)

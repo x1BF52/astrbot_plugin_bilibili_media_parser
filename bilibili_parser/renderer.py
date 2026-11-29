@@ -106,17 +106,6 @@ def build_card_context(
                 "replies": replies,
             }
         )
-    collection_limit = 20
-    collection_parts = [
-        {
-            "index": str(part.index),
-            "title": _escape(_truncate(part.title, 46) or "（未命名）"),
-            "bvid": _escape(part.bvid),
-            "duration": format_duration(part.duration),
-        }
-        for part in video.collection_parts[:collection_limit]
-    ]
-    collection_more = max(len(video.collection_parts) - len(collection_parts), 0)
     return {
         "title": _escape(video.title),
         "description": _escape(description),
@@ -138,9 +127,6 @@ def build_card_context(
         "parts": parts,
         "parts_more": str(parts_more),
         "current_page": str(max(int(current_page or 1), 1)),
-        "collection_title": _escape(video.collection_title),
-        "collection_parts": collection_parts,
-        "collection_more": str(collection_more),
         "stats": [
             {"label": "播放", "value": format_count(stats.view)},
             {"label": "弹幕", "value": format_count(stats.danmaku)},

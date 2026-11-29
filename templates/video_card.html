@@ -318,23 +318,6 @@
       </section>
       {% endif %}
 
-      {% if collection_parts %}
-      <section class="section">
-        <div class="section-title">合集{% if collection_title %}：{{ collection_title | safe }}{% endif %}
-          <span class="source">共 {{ collection_parts | length }}{% if collection_more != "0" %}，还有 {{ collection_more }} 个未显示{% endif %}</span>
-        </div>
-        <ol class="part-list">
-          {% for part in collection_parts %}
-          <li class="part-item">
-            <span class="part-index">{{ part.index }}</span>
-            <span class="part-title">{{ part.title | safe }}</span>
-            <span class="part-duration">{{ part.duration }}</span>
-          </li>
-          {% endfor %}
-        </ol>
-      </section>
-      {% endif %}
-
       {% if featured_comments %}
       <section class="section">
         <div class="section-title">前排评论 <span class="source">随机摘选 {{ featured_comments | length }} 条</span></div>
