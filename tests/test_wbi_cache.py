@@ -64,6 +64,9 @@ class AsyncTTLCacheTests(unittest.IsolatedAsyncioTestCase):
 
             await cache.get_or_fetch(f"k{idx}", 60, fetch)
         self.assertEqual(len(cache), 2)
+        self.assertIsNone(cache.peek("k0"))
+        self.assertEqual(cache.peek("k1"), 1)
+        self.assertEqual(cache.peek("k2"), 2)
 
     async def test_cancel_all_cancels_inflight_and_clears(self):
         cache: AsyncTTLCache[int] = AsyncTTLCache()

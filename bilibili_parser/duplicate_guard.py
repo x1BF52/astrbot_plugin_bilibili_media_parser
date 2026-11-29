@@ -31,6 +31,7 @@ class DuplicateGuard:
             if previous is not None and now - previous < self.window_seconds:
                 return True
 
+            self._seen.pop(key, None)
             self._seen[key] = now
             if len(self._seen) > 2048:
                 cutoff = now - self.window_seconds
@@ -40,7 +41,7 @@ class DuplicateGuard:
                     if timestamp >= cutoff
                 }
                 while len(self._seen) > 2048:
-                    oldest_key = min(self._seen, key=self._seen.get)
+                    oldest_key = next(iter(self._seen))
                     self._seen.pop(oldest_key, None)
             return False
 

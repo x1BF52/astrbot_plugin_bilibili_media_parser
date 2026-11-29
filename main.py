@@ -339,10 +339,13 @@ class BilibiliParserPlugin(Star):
             else:
                 lines.append("自动刷新：不支持（缺少 bili_jct / refresh_token，建议使用扫码登录）")
             if creds.updated_at > 0:
-                updated_str = datetime.fromtimestamp(creds.updated_at).strftime(
-                    "%Y-%m-%d %H:%M:%S"
-                )
-                lines.append(f"最近更新：{updated_str}")
+                try:
+                    updated_str = datetime.fromtimestamp(creds.updated_at).strftime(
+                        "%Y-%m-%d %H:%M:%S"
+                    )
+                    lines.append(f"最近更新：{updated_str}")
+                except (OSError, OverflowError, ValueError):
+                    pass
             try:
                 nav = await self._auth_client.fetch_nav_user(creds)
                 if nav.is_login:
@@ -545,6 +548,17 @@ class BilibiliParserPlugin(Star):
             reserved_video_id = resolved.canonical_id
 
             video = await self._get_video_info(resolved)
+            page = max(min(int(reference.page or 1), video.page_count), 1)
+            use_image_card = self.config.get("render_mode", "image_card") != "text"
+
+            # 若长图与 AI 概要均已命中缓存，直接跳过评论接口请求与二次渲染。
+            cached_card_path = self._try_cached_card_for_video(video, page) if use_image_card else ""
+            if cached_card_path:
+                delivered = await self._deliver_video_card(event, video, cached_card_path)
+                if delivered is not None:
+                    yield delivered
+                return
+
             summarized_video, commented_video = await asyncio.gather(
                 self._with_optional_summary(event, video),
                 self._with_featured_comments(video),
@@ -555,13 +569,11 @@ class BilibiliParserPlugin(Star):
                 summary_source=summarized_video.summary_source,
                 featured_comments=commented_video.featured_comments,
             )
-            page = max(min(int(reference.page or 1), video.page_count), 1)
 
-            if self.config.get("render_mode", "image_card") == "text":
-                text = build_text_fallback(video)
-                if self._should_send_video_url():
-                    text = self._with_source_link(text, video)
-                delivered = await self._deliver_plain(event, text)
+            if not use_image_card:
+                delivered = await self._deliver_plain(
+                    event, self._format_text_reply(video)
+                )
                 if delivered is not None:
                     yield delivered
             else:
@@ -569,19 +581,13 @@ class BilibiliParserPlugin(Star):
                     image_path = await self._render_card(video, page)
                 except Exception:
                     logger.exception("B站视频解析：长图卡片渲染失败，已降级为文本")
-                    text = build_text_fallback(video)
-                    if self._should_send_video_url():
-                        text = self._with_source_link(text, video)
-                    delivered = await self._deliver_plain(event, text)
+                    delivered = await self._deliver_plain(
+                        event, self._format_text_reply(video)
+                    )
                     if delivered is not None:
                         yield delivered
                 else:
-                    chain_items: list[Any] = [Comp.Image.fromFileSystem(image_path)]
-                    if self._should_send_video_url():
-                        chain_items.append(
-                            Comp.Plain(f"B站视频源链接：\n{video.canonical_url}")
-                        )
-                    delivered = await self._deliver_chain(event, chain_items)
+                    delivered = await self._deliver_video_card(event, video, image_path)
                     if delivered is not None:
                         yield delivered
         except BilibiliApiError as exc:
@@ -606,6 +612,37 @@ class BilibiliParserPlugin(Star):
                 )
                 if delivered is not None:
                     yield delivered
+
+    def _format_text_reply(self, video: VideoInfo) -> str:
+        text = build_text_fallback(video)
+        if self._should_send_video_url():
+            return self._with_source_link(text, video)
+        return text
+
+    async def _deliver_video_card(
+        self, event: AstrMessageEvent, video: VideoInfo, image_path: str
+    ):
+        chain_items: list[Any] = [Comp.Image.fromFileSystem(image_path)]
+        if self._should_send_video_url():
+            chain_items.append(Comp.Plain(f"B站视频源链接：\n{video.canonical_url}"))
+        return await self._deliver_chain(event, chain_items)
+
+    def _try_cached_card_for_video(self, video: VideoInfo, page: int) -> str:
+        if self._config_int("card_cache_seconds", 300, 0, 3600) <= 0:
+            return ""
+        candidate = video
+        if bool(self.config.get("enable_ai_summary", True)):
+            if self._config_int("summary_cache_seconds", 86400, 0, 604800) <= 0:
+                return ""
+            cached_summary = self._summary_cache.peek(video.canonical_id)
+            if cached_summary is None:
+                return ""
+            candidate = replace(
+                video,
+                summary=cached_summary[0],
+                summary_source=cached_summary[1],
+            )
+        return self._cached_card_path(self._card_cache_key(candidate, page))
 
     async def _get_video_info(self, resolved: ResolvedVideo) -> VideoInfo:
         ttl = self._config_int("video_cache_seconds", 300, 0, 86400)
@@ -928,6 +965,8 @@ class BilibiliParserPlugin(Star):
         return image_path
 
     def _prune_card_cache(self) -> None:
+        if len(self._card_cache) <= 512:
+            return
         now = time.monotonic()
         kept: dict[str, tuple[float, str, float]] = {}
         for cache_key, entry in self._card_cache.items():
@@ -937,16 +976,17 @@ class BilibiliParserPlugin(Star):
                 self._delete_card_file(entry[1])
         self._card_cache = kept
         while len(self._card_cache) > 512:
-            oldest_key = min(
-                self._card_cache,
-                key=lambda cache_key: self._card_cache[cache_key][0],
-            )
+            oldest_key = next(iter(self._card_cache))
             self._delete_card_file(self._card_cache[oldest_key][1])
             self._card_cache.pop(oldest_key, None)
 
     def _cached_card_path(self, cache_key: str) -> str:
         entry = self._card_cache.get(cache_key)
-        if entry is None or entry[2] <= time.monotonic():
+        if entry is None:
+            return ""
+        if entry[2] <= time.monotonic():
+            self._card_cache.pop(cache_key, None)
+            self._delete_card_file(entry[1])
             return ""
         return entry[1] if Path(entry[1]).is_file() else ""
 
@@ -964,7 +1004,7 @@ class BilibiliParserPlugin(Star):
     ) -> None:
         if ttl <= 0:
             return
-        previous = self._card_cache.get(cache_key)
+        previous = self._card_cache.pop(cache_key, None)
         if previous and previous[1] != image_path:
             self._delete_card_file(previous[1])
         self._card_cache[cache_key] = (now, image_path, now + ttl)

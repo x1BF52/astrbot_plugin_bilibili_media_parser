@@ -103,6 +103,9 @@ class _FakeRedirectSession:
         self.requested.append(url)
         return _FakeResponse(302, {"Location": self.location})
 
+    async def close(self):
+        self.closed = True
+
 
 class ResolveReferenceRedirectTests(unittest.TestCase):
     def _resolve(self, location):
@@ -133,6 +136,30 @@ class SubtitleLanguagePriorityTests(unittest.TestCase):
         langs = ["en", "ai-zh", "zh-CN"]
         ordered = sorted(langs, key=_subtitle_lang_priority)
         self.assertEqual(ordered, ["zh-CN", "ai-zh", "en"])
+
+
+class ResolveCacheAndImageCandidateTests(unittest.TestCase):
+    def test_resolve_reference_caches_short_links(self):
+        async def run():
+            client = BilibiliApiClient()
+            session = _FakeRedirectSession("https://www.bilibili.com/video/BV1xx411c7mD")
+            client._session = session
+            ref = VideoReference("url", "https://b23.tv/AbCd12")
+            first = await client.resolve_reference(ref)
+            second = await client.resolve_reference(ref)
+            self.assertEqual(first, second)
+            self.assertEqual(len(session.requested), 1)
+            await client.close()
+
+        asyncio.run(run())
+
+    def test_image_url_candidates_prefer_original_host_first(self):
+        candidates = BilibiliApiClient._image_url_candidates(
+            "http://i2.hdslb.com/bfs/archive/cover.jpg"
+        )
+        self.assertEqual(candidates[0], "https://i2.hdslb.com/bfs/archive/cover.jpg")
+        self.assertIn("https://i0.hdslb.com/bfs/archive/cover.jpg", candidates)
+        self.assertEqual(len(candidates), len(set(candidates)))
 
 
 if __name__ == "__main__":

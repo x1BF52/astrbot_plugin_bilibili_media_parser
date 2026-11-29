@@ -351,6 +351,62 @@ class MessageHandlingTests(unittest.TestCase):
         self.assertNotIn("https://www.bilibili.com/video/", without_url[0])
         self.assertIn("https://www.bilibili.com/video/BV1xx411c7mD", with_url[0])
 
+    def test_cached_card_hit_skips_comments_and_rerender(self):
+        async def run():
+            plugin = make_plugin(
+                enable_ai_summary=True,
+                duplicate_window_seconds=0,
+            )
+            with TemporaryDirectory() as tmp:
+                plugin.html_render = lambda *args, **kwargs: None
+                comment_calls = 0
+                subtitle_calls = 0
+                render_calls = 0
+
+                async def fake_fetch(_resolved):
+                    return MODELS.video_from_view_data(VIEW_DATA)
+
+                async def fake_subtitle(_video, **_kwargs):
+                    nonlocal subtitle_calls
+                    subtitle_calls += 1
+                    return "一段可用字幕"
+
+                async def fake_comments(_video, **_kwargs):
+                    nonlocal comment_calls
+                    comment_calls += 1
+                    return []
+
+                async def fake_render(template, data, return_url=False, options=None):
+                    nonlocal render_calls
+                    render_calls += 1
+                    card = Path(tmp) / f"card_{render_calls}.jpg"
+                    card.write_text("img", encoding="utf-8")
+                    return str(card)
+
+                async def fake_image(_url, **_kwargs):
+                    return "data:image/jpeg;base64,AAAA"
+
+                plugin._client.fetch_video_info = fake_fetch
+                plugin._client.fetch_public_subtitle = fake_subtitle
+                plugin._client.fetch_featured_comments = fake_comments
+                plugin._client.fetch_image_data_uri = fake_image
+                plugin.html_render = fake_render
+
+                first_event = FakeEvent("https://www.bilibili.com/video/BV1xx411c7mD")
+                first_res = [r async for r in plugin.on_message(first_event)]
+                second_event = FakeEvent("https://www.bilibili.com/video/BV1xx411c7mD")
+                second_res = [r async for r in plugin.on_message(second_event)]
+
+                await plugin.terminate()
+                return subtitle_calls, comment_calls, render_calls, first_res, second_res
+
+        subtitle_calls, comment_calls, render_calls, first_res, second_res = asyncio.run(run())
+        self.assertEqual(subtitle_calls, 1)
+        self.assertEqual(comment_calls, 1)
+        self.assertEqual(render_calls, 1)
+        self.assertEqual(len(first_res), 1)
+        self.assertEqual(len(second_res), 1)
+
     def test_default_uses_official_reply_pipeline(self):
         async def run():
             plugin = make_plugin(

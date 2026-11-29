@@ -15,13 +15,28 @@ class AsyncTTLCache(Generic[T]):
 
     def __init__(self, *, max_size: int = 512) -> None:
         self._max_size = max(int(max_size), 1)
-        # Entry layout: (written_at, expires_at, value)
+        # Entry layout: (written_at, expires_at, value); dict order tracks write recency.
         self._entries: dict[str, tuple[float, float, T]] = {}
         self._inflight: dict[str, asyncio.Task[T]] = {}
         self._lock = asyncio.Lock()
 
     def __len__(self) -> int:
         return len(self._entries)
+
+    def peek(
+        self,
+        key: str,
+        *,
+        copy_fn: Callable[[T], T] | None = None,
+    ) -> T | None:
+        """Return a valid cached value without starting a fetch, or None on miss."""
+        cached = self._entries.get(key)
+        if cached is None:
+            return None
+        if cached[1] <= time.monotonic():
+            self._entries.pop(key, None)
+            return None
+        return copy_fn(cached[2]) if copy_fn is not None else cached[2]
 
     async def get_or_fetch(
         self,
@@ -61,6 +76,8 @@ class AsyncTTLCache(Generic[T]):
                     if cacheable:
                         written_at = time.monotonic()
                         stored = copy_fn(result) if copy_fn is not None else result
+                        # Re-insert so dict order reflects the most recent write for O(1) eviction.
+                        self._entries.pop(key, None)
                         self._entries[key] = (written_at, written_at + ttl, stored)
                         self._prune(written_at)
 
@@ -68,16 +85,15 @@ class AsyncTTLCache(Generic[T]):
         return copy_fn(result) if copy_fn is not None else result
 
     def _prune(self, now: float) -> None:
+        if len(self._entries) <= self._max_size:
+            return
         self._entries = {
             cache_key: entry
             for cache_key, entry in self._entries.items()
             if entry[1] > now
         }
         while len(self._entries) > self._max_size:
-            oldest_key = min(
-                self._entries,
-                key=lambda cache_key: self._entries[cache_key][0],
-            )
+            oldest_key = next(iter(self._entries))
             self._entries.pop(oldest_key, None)
 
     def clear(self) -> None:

@@ -17,6 +17,7 @@ from urllib.parse import urljoin, urlparse, urlsplit, urlunsplit
 import aiohttp
 from PIL import Image, ImageOps
 
+from .cache import AsyncTTLCache
 from .extractor import (
     VideoReference,
     extract_video_reference,
@@ -246,6 +247,7 @@ class BilibiliApiClient:
         self._wbi_mixin_key: str = ""
         self._wbi_fetched_at: float = 0.0
         self._wbi_lock = asyncio.Lock()
+        self._resolve_cache: AsyncTTLCache[ResolvedVideo] = AsyncTTLCache(max_size=512)
         self._session: aiohttp.ClientSession | None = None
 
     def set_credentials(
@@ -346,16 +348,28 @@ class BilibiliApiClient:
         return self._session
 
     async def close(self) -> None:
+        await self._resolve_cache.cancel_all()
         if self._session is not None and not self._session.closed:
             await self._session.close()
 
     async def resolve_reference(self, reference: VideoReference) -> ResolvedVideo:
         if reference.kind in _VIDEO_KINDS:
             return ResolvedVideo(reference.kind, reference.value)
+        cache_key = f"{reference.kind}:{reference.value}"
         if reference.kind == "title_search":
-            return await self.search_video_by_title(reference.value)
+            return await self._resolve_cache.get_or_fetch(
+                cache_key,
+                600,
+                lambda: self.search_video_by_title(reference.value),
+            )
+        return await self._resolve_cache.get_or_fetch(
+            cache_key,
+            600,
+            lambda: self._resolve_short_url(reference.value),
+        )
 
-        current = reference.value
+    async def _resolve_short_url(self, url: str) -> ResolvedVideo:
+        current = url
         for _ in range(6):
             self._validate_bilibili_url(current)
             direct = extract_video_reference(current)
@@ -772,13 +786,14 @@ class BilibiliApiClient:
         ):
             return []
 
-        candidates: list[str] = []
+        candidates: list[str] = [
+            urlunsplit(("https", parsed.netloc, parsed.path, parsed.query, ""))
+        ]
         if host.endswith(".hdslb.com"):
             for cdn_host in ("i0.hdslb.com", "i1.hdslb.com", "i2.hdslb.com", "i3.hdslb.com"):
                 candidates.append(
                     urlunsplit(("https", cdn_host, parsed.path, parsed.query, ""))
                 )
-        candidates.append(urlunsplit(("https", parsed.netloc, parsed.path, parsed.query, "")))
         return list(dict.fromkeys(candidates))
 
     @staticmethod

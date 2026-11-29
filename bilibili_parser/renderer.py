@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+from functools import lru_cache
 import html
 import io
 from datetime import datetime
@@ -42,6 +43,15 @@ def _truncate(value: str, length: int) -> str:
     return normalized[: max(length - 1, 0)].rstrip() + "…"
 
 
+def _format_timestamp(ts: int) -> str:
+    if not ts:
+        return "未知时间"
+    try:
+        return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M")
+    except (OSError, OverflowError, ValueError):
+        return "未知时间"
+
+
 def build_card_context(
     video: VideoInfo,
     *,
@@ -51,11 +61,7 @@ def build_card_context(
     qr_src: str = "",
     current_page: int = 1,
 ) -> dict[str, Any]:
-    published = (
-        datetime.fromtimestamp(video.published_at).strftime("%Y-%m-%d %H:%M")
-        if video.published_at
-        else "未知时间"
-    )
+    published = _format_timestamp(video.published_at)
     stats = video.stats
     description = _truncate(video.description, 520) or "UP 主暂未填写视频简介。"
     summary = _truncate(video.summary, 700)
@@ -168,6 +174,7 @@ def build_text_fallback(video: VideoInfo) -> str:
     return "\n".join(lines)
 
 
+@lru_cache(maxsize=256)
 def make_qr_data_uri(text: str) -> str:
     try:
         import qrcode
