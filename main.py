@@ -24,11 +24,21 @@ from .bilibili_parser.api_client import (
     BilibiliApiError,
     ResolvedVideo,
 )
+from .bilibili_parser.auth import (
+    BilibiliAuthClient,
+    BilibiliAuthError,
+    BilibiliAuthExpiredError,
+    BilibiliAuthStore,
+    BilibiliCredentials,
+    render_qrcode_png,
+)
+from .bilibili_parser.cache import AsyncTTLCache
 from .bilibili_parser.commands import (
     DownloadCommand,
     is_download_cancel_command,
     is_download_status_command,
     live_room_id_from_target,
+    parse_auth_command,
     parse_download_command,
     parse_live_monitor_command,
     parse_live_query_command,
@@ -37,6 +47,7 @@ from .bilibili_parser.commands import (
 from .bilibili_parser.duplicate_guard import DuplicateGuard
 from .bilibili_parser.extractor import (
     VideoReference,
+    extract_bilibili_card_title,
     extract_video_reference,
     extract_video_references,
 )
@@ -81,6 +92,22 @@ from .bilibili_parser.renderer import (
 # 走通用内容卡片流程的引用类型（专栏/直播/动态/番剧/UP 主/收藏夹/合集）。
 _CONTENT_KINDS = {
     "article", "live", "dynamic", "ep", "ss", "user", "favlist", "season",
+}
+_CARD_RENDER_OPTIONS: dict[str, Any] = {
+    "type": "jpeg",
+    "quality": 90,
+    "full_page": True,
+    "animations": "disabled",
+    "caret": "hide",
+    "scale": "css",
+}
+_STANDARD_CONTENT_CONTEXT_BUILDERS: dict[str, Callable[..., dict[str, Any]]] = {
+    "article": build_article_card_context,
+    "live": build_live_card_context,
+    "ep": build_bangumi_card_context,
+    "ss": build_bangumi_card_context,
+    "favlist": build_favlist_card_context,
+    "season": build_collection_card_context,
 }
 
 
@@ -136,17 +163,13 @@ class BilibiliParserPlugin(Star):
         self._content_template = (
             Path(__file__).parent / "templates" / "content_card.html"
         ).read_text(encoding="utf-8")
-        self._cache: dict[str, tuple[float, VideoInfo]] = {}
-        self._audio_cache: dict[str, tuple[float, AudioInfo]] = {}
-        # 值结构：(写入时间, 过期时间, 内容对象)，按条目各自过期。
-        self._content_cache: dict[str, tuple[float, float, Any]] = {}
-        self._inflight: dict[str, asyncio.Task[VideoInfo]] = {}
-        self._audio_inflight: dict[str, asyncio.Task[AudioInfo]] = {}
-        # 内容卡片与视频/音频一样做 inflight 去重，避免同一链接被并发重复请求。
-        self._content_inflight: dict[str, asyncio.Task[Any]] = {}
-        self._cache_lock = asyncio.Lock()
+        self._video_cache: AsyncTTLCache[VideoInfo] = AsyncTTLCache(max_size=512)
+        self._audio_cache: AsyncTTLCache[AudioInfo] = AsyncTTLCache(max_size=512)
+        self._content_cache: AsyncTTLCache[Any] = AsyncTTLCache(max_size=512)
         # 值结构：(写入时间, 图片路径, 过期时间)，每条长图各自过期。
         self._card_cache: dict[str, tuple[float, str, float]] = {}
+        self._card_render_inflight: dict[str, asyncio.Task[str]] = {}
+        self._card_render_lock = asyncio.Lock()
         self._pending_downloads: dict[str, PendingDownload] = {}
         self._download_lock = asyncio.Lock()
         self._download_jobs: dict[str, DownloadJob] = {}
@@ -163,20 +186,29 @@ class BilibiliParserPlugin(Star):
         self._live_notify_failures: dict[tuple[int, str], int] = {}
         self._live_monitor_lock = asyncio.Lock()
         self._live_store: LiveSubscriptionStore | None = None
+        self._auth_store: BilibiliAuthStore | None = None
+        self._auth_client = BilibiliAuthClient(self._client.get_session)
+        self._auth_lock = asyncio.Lock()
+        self._credentials = self._load_stored_credentials()
+        self._apply_effective_credentials()
+        self._cookie_refresh_task: asyncio.Task | None = None
+        self._qr_login_task: asyncio.Task | None = None
         # AI 总结要抓字幕并调用模型，按内容编号缓存结果避免反复消耗额度。
         self._summary_cache: dict[str, tuple[float, str, str]] = {}
         # 群聊长时间没人发言时消息入口不会触发，插件加载时就先起轮询任务。
         # 事件循环尚未就绪则跳过，后续消息仍会调用同一个引导方法。
         try:
             self._ensure_live_monitor_started()
+            self._ensure_cookie_refresh_started()
         except RuntimeError:
-            logger.info("B站直播监控：事件循环尚未就绪，稍后由消息入口启动轮询")
+            logger.info("B站解析插件：事件循环尚未就绪，稍后由消息入口启动后台任务")
 
     @filter.event_message_type(filter.EventMessageType.ALL)
     async def on_message(self, event: AstrMessageEvent):
         if self._is_self_message(event):
             return
         self._ensure_live_monitor_started()
+        self._ensure_cookie_refresh_started()
 
         # 只有本插件确实处理了这条消息（下载命令或 B 站链接）时才终止事件
         # 传播，避免拦截普通聊天消息，导致其他插件和主 agent 无法收到。
@@ -236,15 +268,39 @@ class BilibiliParserPlugin(Star):
                     yield result
                 return
 
+            auth_command = self._parse_auth_command(message_text)
+            if auth_command is not None:
+                handled = True
+                async for result in self._handle_auth_command(event, auth_command):
+                    yield result
+                return
+
             try:
                 message_parts = event.get_messages()
             except (AttributeError, TypeError):
                 message_parts = getattr(event.message_obj, "message", [])
+            raw_message = getattr(event.message_obj, "raw_message", None)
             references = extract_video_references(
                 message_text,
                 message_parts,
-                getattr(event.message_obj, "raw_message", None),
+                raw_message,
             )
+            if not references and bool(
+                self.config.get("enable_qq_card_title_search", True)
+            ):
+                card_title = extract_bilibili_card_title(
+                    message_text,
+                    message_parts,
+                    raw_message,
+                )
+                if card_title:
+                    references = [
+                        VideoReference(
+                            "title_search",
+                            card_title,
+                            source="mini_program_card",
+                        )
+                    ]
             if not references:
                 return
             handled = True
@@ -291,6 +347,301 @@ class BilibiliParserPlugin(Star):
 
         async for result in self._handle_video(event, reference):
             yield result
+
+    # ------------------------------------------------------------------
+    # B 站扫码登录与 Cookie 自动刷新
+    # ------------------------------------------------------------------
+
+    def _auth_store_path(self) -> Path:
+        data_dir = StarTools.get_data_dir("astrbot_plugin_bilibili_media_parser")
+        return Path(data_dir) / "bilibili_auth.json"
+
+    def _get_auth_store(self) -> BilibiliAuthStore:
+        if self._auth_store is None:
+            self._auth_store = BilibiliAuthStore(self._auth_store_path())
+        return self._auth_store
+
+    def _load_stored_credentials(self) -> BilibiliCredentials:
+        try:
+            return self._get_auth_store().load()
+        except OSError:
+            return BilibiliCredentials()
+
+    def _manual_credentials(self) -> BilibiliCredentials:
+        sessdata = str(self.config.get("bilibili_sessdata", "") or "").strip()
+        if not sessdata:
+            return BilibiliCredentials()
+        return BilibiliCredentials(sessdata=sessdata, source="manual")
+
+    def _effective_credentials(self) -> BilibiliCredentials:
+        if self._credentials.is_logged_in:
+            return self._credentials
+        return self._manual_credentials()
+
+    def _apply_effective_credentials(self) -> None:
+        creds = self._effective_credentials()
+        self._client.set_credentials(
+            creds.sessdata,
+            bili_jct=creds.bili_jct,
+            dedeuserid=creds.dedeuserid,
+        )
+
+    def _cookie_auto_refresh_enabled(self) -> bool:
+        return bool(self.config.get("enable_cookie_auto_refresh", True))
+
+    def _cookie_refresh_interval_seconds(self) -> int:
+        return self._config_int("cookie_refresh_interval_hours", 12, 1, 168) * 3600
+
+    def _ensure_cookie_refresh_started(self) -> None:
+        if not self._cookie_auto_refresh_enabled():
+            return
+        if not self._credentials.can_refresh:
+            return
+        if self._cookie_refresh_task is not None and not self._cookie_refresh_task.done():
+            return
+        self._cookie_refresh_task = asyncio.create_task(self._cookie_refresh_loop())
+
+    async def _cookie_refresh_loop(self) -> None:
+        # 启动后稍等片刻再做首次检查，避免阻塞插件加载高峰。
+        await asyncio.sleep(15)
+        while True:
+            if not self._cookie_auto_refresh_enabled():
+                logger.info("B站 Cookie 自动刷新：开关已关闭，停止定时任务")
+                return
+            if not self._credentials.can_refresh:
+                return
+            interval = self._cookie_refresh_interval_seconds()
+            try:
+                refreshed, _ = await self._refresh_cookie_once(force=False)
+                if refreshed:
+                    logger.info("B站 Cookie 自动刷新：已成功续期并保存新凭证")
+            except asyncio.CancelledError:
+                raise
+            except BilibiliAuthExpiredError as exc:
+                # 已明确失效（-101）时停止后台空转，等管理员重新扫码后再重启任务。
+                logger.warning("B站 Cookie 自动刷新：%s，已暂停后台任务", exc)
+                return
+            except Exception:
+                logger.exception("B站 Cookie 自动刷新：检查或续期失败，将在稍后重试")
+                interval = min(interval, 3600)
+            await asyncio.sleep(interval)
+
+    async def _refresh_cookie_once(
+        self, *, force: bool = False
+    ) -> tuple[bool, BilibiliCredentials]:
+        async with self._auth_lock:
+            creds = self._effective_credentials()
+            refreshed, new_creds = await self._auth_client.check_and_refresh(
+                creds, force=force
+            )
+            if refreshed:
+                self._get_auth_store().save(new_creds)
+                self._credentials = new_creds
+                self._apply_effective_credentials()
+            return refreshed, new_creds
+
+    def _auth_keyword(self) -> str:
+        return self._config_str("bilibili_auth_keyword", "B站登录").strip()
+
+    def _parse_auth_command(self, message: str) -> str | None:
+        return parse_auth_command(message, self._auth_keyword())
+
+    @staticmethod
+    def _is_admin(event: AstrMessageEvent) -> bool:
+        try:
+            return bool(event.is_admin())
+        except (AttributeError, TypeError):
+            return False
+
+    async def _handle_auth_command(self, event: AstrMessageEvent, action: str):
+        if not self._is_admin(event):
+            yield event.plain_result("仅管理员可使用 B 站登录管理命令。")
+            return
+
+        keyword = self._auth_keyword()
+        if action == "help":
+            yield event.plain_result(
+                f"B 站登录管理（仅管理员，建议私聊操作）：\n"
+                f"• {keyword} 扫码 — 生成 B 站登录二维码（支持自动刷新 Cookie）\n"
+                f"• {keyword} 状态 — 查看当前登录账号与自动刷新状态\n"
+                f"• {keyword} 刷新 — 立即检查并刷新 B 站 Cookie\n"
+                f"• {keyword} 退出 — 清除扫码登录保存的 Cookie"
+            )
+            return
+
+        if action == "status":
+            creds = self._effective_credentials()
+            if not creds.is_logged_in:
+                yield event.plain_result(
+                    f"当前未登录 B 站。可发送“{keyword} 扫码”登录，或在配置中填写 bilibili_sessdata。"
+                )
+                return
+            source_label = {
+                "qrcode": "扫码登录",
+                "refreshed": "扫码登录（已自动续期）",
+                "manual": "手动配置 bilibili_sessdata",
+            }.get(creds.source, creds.source or "未知")
+            lines = [f"凭证来源：{source_label}"]
+            if creds.can_refresh:
+                auto_text = "已开启" if self._cookie_auto_refresh_enabled() else "已关闭"
+                interval_h = self._config_int("cookie_refresh_interval_hours", 12, 1, 168)
+                lines.append(f"自动刷新：支持（后台任务{auto_text}，每 {interval_h} 小时检查）")
+            else:
+                lines.append("自动刷新：不支持（缺少 bili_jct / refresh_token，建议使用扫码登录）")
+            if creds.updated_at > 0:
+                updated_str = datetime.fromtimestamp(creds.updated_at).strftime(
+                    "%Y-%m-%d %H:%M:%S"
+                )
+                lines.append(f"最近更新：{updated_str}")
+            try:
+                nav = await self._auth_client.fetch_nav_user(creds)
+                if nav.is_login:
+                    vip_suffix = f"（{nav.vip_label}）" if nav.vip_label else ""
+                    lines.append(f"在线校验：已登录 — {nav.uname} (UID: {nav.mid}){vip_suffix}")
+                else:
+                    lines.append("在线校验：登录态已失效，请重新扫码登录")
+            except BilibiliAuthError as exc:
+                lines.append(f"在线校验失败：{exc}")
+            yield event.plain_result("\n".join(lines))
+            return
+
+        if action == "refresh":
+            creds = self._effective_credentials()
+            if not creds.is_logged_in:
+                yield event.plain_result(f"当前未登录 B 站，请先发送“{keyword} 扫码”。")
+                return
+            if not creds.can_refresh:
+                yield event.plain_result(
+                    f"当前凭证为手动填写的 SESSDATA，缺少 refresh_token 无法自动刷新；请发送“{keyword} 扫码”重新登录。"
+                )
+                return
+            try:
+                refreshed, _ = await self._refresh_cookie_once(force=False)
+            except BilibiliAuthExpiredError as exc:
+                yield event.plain_result(str(exc))
+                return
+            except BilibiliAuthError as exc:
+                yield event.plain_result(f"刷新 Cookie 失败：{exc}")
+                return
+            if refreshed:
+                yield event.plain_result("B 站 Cookie 已刷新并保存。")
+            else:
+                yield event.plain_result("当前 B 站 Cookie 仍有效，暂不需要刷新。")
+            return
+
+        if action == "logout":
+            if self._qr_login_task is not None and not self._qr_login_task.done():
+                self._qr_login_task.cancel()
+                self._qr_login_task = None
+            async with self._auth_lock:
+                removed = self._get_auth_store().clear()
+                self._credentials = BilibiliCredentials()
+                self._apply_effective_credentials()
+            if self._manual_credentials().is_logged_in:
+                yield event.plain_result(
+                    "已清除扫码登录凭证，当前已回退使用配置中的 bilibili_sessdata。"
+                )
+            elif removed:
+                yield event.plain_result("已清除 B 站登录凭证。")
+            else:
+                yield event.plain_result("当前没有已保存的扫码登录凭证。")
+            return
+
+        if action == "login":
+            if self._qr_login_task is not None and not self._qr_login_task.done():
+                self._qr_login_task.cancel()
+            try:
+                qr_session = await self._auth_client.generate_qrcode()
+                png_bytes = render_qrcode_png(qr_session.url)
+            except BilibiliAuthError as exc:
+                yield event.plain_result(f"生成 B 站登录二维码失败：{exc}")
+                return
+
+            qr_path: Path | None = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    prefix="bili_qr_", suffix=".png", delete=False
+                ) as tmp_file:
+                    qr_path = Path(tmp_file.name)
+                    tmp_file.write(png_bytes)
+            except OSError as exc:
+                if qr_path is not None:
+                    self._delete_card_file(str(qr_path))
+                yield event.plain_result(f"保存二维码临时文件失败：{exc}")
+                return
+
+            self._qr_login_task = asyncio.create_task(
+                self._poll_qr_login(
+                    event.unified_msg_origin, qr_session.qrcode_key, qr_path
+                )
+            )
+            yield event.chain_result(
+                [
+                    Comp.Image.fromFileSystem(str(qr_path)),
+                    Comp.Plain(
+                        "请使用 B 站 App 扫描二维码并确认登录（约 3 分钟内有效，建议私聊操作）。"
+                    ),
+                ]
+            )
+            return
+
+    async def _poll_qr_login(
+        self,
+        umo: str,
+        qrcode_key: str,
+        qr_path: Path,
+        *,
+        poll_interval: float = 3.0,
+        timeout_seconds: float = 180.0,
+    ) -> None:
+        deadline = time.monotonic() + timeout_seconds
+        try:
+            while time.monotonic() < deadline:
+                await asyncio.sleep(poll_interval)
+                try:
+                    result = await self._auth_client.poll_qrcode(qrcode_key)
+                except BilibiliAuthError as exc:
+                    logger.warning("B站扫码登录：轮询失败：%s", exc)
+                    continue
+
+                if result.status in {"waiting", "scanned"}:
+                    continue
+                if result.status == "expired":
+                    await self._send_auth_notice(
+                        umo, "B 站登录二维码已失效，如需登录请重新发送扫码命令。"
+                    )
+                    return
+                if result.status == "success" and result.credentials is not None:
+                    async with self._auth_lock:
+                        self._get_auth_store().save(result.credentials)
+                        self._credentials = result.credentials
+                        self._apply_effective_credentials()
+                    self._ensure_cookie_refresh_started()
+                    account_text = ""
+                    try:
+                        nav = await self._auth_client.fetch_nav_user(result.credentials)
+                        if nav.is_login and nav.uname:
+                            account_text = f"（{nav.uname}，UID: {nav.mid}）"
+                    except BilibiliAuthError:
+                        pass
+                    await self._send_auth_notice(
+                        umo,
+                        f"B 站扫码登录成功{account_text}！已保存凭证并启用 Cookie 自动刷新。",
+                    )
+                    return
+            await self._send_auth_notice(
+                umo, "B 站扫码登录已超时，如需登录请重新发送扫码命令。"
+            )
+        finally:
+            self._delete_card_file(str(qr_path))
+
+    async def _send_auth_notice(self, umo: str, text: str) -> None:
+        if not umo:
+            return
+        try:
+            await self.context.send_message(umo, MessageChain([Comp.Plain(text)]))
+        except Exception:
+            logger.exception("B站登录：推送登录结果通知失败")
 
     # ------------------------------------------------------------------
     # 直播查询与开播提醒
@@ -748,39 +1099,13 @@ class BilibiliParserPlugin(Star):
                 yield event.plain_result("B站视频解析失败，请稍后重试。")
 
     async def _get_video_info(self, resolved: ResolvedVideo) -> VideoInfo:
-        key = resolved.canonical_id
-        now = time.monotonic()
         ttl = self._config_int("video_cache_seconds", 300, 0, 86400)
-
-        async with self._cache_lock:
-            cached = self._cache.get(key)
-            if cached and ttl > 0 and now - cached[0] < ttl:
-                return self._copy_video(cached[1])
-            task = self._inflight.get(key)
-            if task is None:
-                task = asyncio.create_task(self._client.fetch_video_info(resolved))
-                self._inflight[key] = task
-
-        try:
-            video = await task
-            succeeded = True
-        except BaseException:
-            succeeded = False
-            raise
-        finally:
-            if task.done():
-                async with self._cache_lock:
-                    if self._inflight.get(key) is task:
-                        self._inflight.pop(key, None)
-                    # 在同一把锁内写缓存，避免 inflight 已清空而缓存
-                    # 尚未写入的窗口里并发请求重复拉取同一视频。
-                    if succeeded and ttl > 0:
-                        self._cache[key] = (
-                            time.monotonic(),
-                            self._copy_video(video),
-                        )
-                        self._prune_cache(ttl)
-        return self._copy_video(video)
+        return await self._video_cache.get_or_fetch(
+            resolved.canonical_id,
+            ttl,
+            lambda: self._client.fetch_video_info(resolved),
+            copy_fn=self._copy_video,
+        )
 
     async def _handle_audio(self, event: AstrMessageEvent, reference) -> AsyncGenerator:
         """Handle a Bilibili audio (AU) reference."""
@@ -856,92 +1181,38 @@ class BilibiliParserPlugin(Star):
                 )
 
     async def _get_audio_info(self, resolved: ResolvedVideo) -> AudioInfo:
-        key = resolved.canonical_id
-        now = time.monotonic()
         ttl = self._config_int("video_cache_seconds", 300, 0, 86400)
-
-        async with self._cache_lock:
-            cached = self._audio_cache.get(key)
-            if cached and ttl > 0 and now - cached[0] < ttl:
-                return cached[1]
-            # 与视频共用同一套 inflight 去重：并发解析同一音频时只请求一次。
-            task = self._audio_inflight.get(key)
-            if task is None:
-                task = asyncio.create_task(self._client.fetch_audio_info(resolved))
-                self._audio_inflight[key] = task
-
-        try:
-            audio = await task
-            succeeded = True
-        except BaseException:
-            succeeded = False
-            raise
-        finally:
-            if task.done():
-                async with self._cache_lock:
-                    if self._audio_inflight.get(key) is task:
-                        self._audio_inflight.pop(key, None)
-                    if succeeded and ttl > 0:
-                        self._audio_cache[key] = (time.monotonic(), audio)
-                        self._prune_audio_cache(ttl)
-        return audio
-
-    def _prune_audio_cache(self, ttl: int) -> None:
-        if len(self._audio_cache) <= 512:
-            return
-        cutoff = time.monotonic() - ttl
-        self._audio_cache = {
-            cache_key: entry
-            for cache_key, entry in self._audio_cache.items()
-            if entry[0] >= cutoff
-        }
-        while len(self._audio_cache) > 512:
-            oldest_key = min(
-                self._audio_cache,
-                key=lambda cache_key: self._audio_cache[cache_key][0],
-            )
-            self._audio_cache.pop(oldest_key, None)
+        return await self._audio_cache.get_or_fetch(
+            resolved.canonical_id,
+            ttl,
+            lambda: self._client.fetch_audio_info(resolved),
+        )
 
     async def _render_audio_card(self, audio: AudioInfo) -> str:
         cache_key = f"audio:{audio.canonical_id}"
-        now = time.monotonic()
         card_ttl = self._config_int("card_cache_seconds", 300, 0, 3600)
-        cached_path = self._cached_card_path(cache_key)
-        if cached_path:
-            return cached_path
 
-        cover_src, avatar_src = await asyncio.gather(
-            self._client.fetch_image_data_uri(
-                audio.cover_url, max_dimension=1280
-            ),
-            self._client.fetch_image_data_uri(
-                audio.owner_face_url, max_dimension=160
-            ),
-        )
-        if not cover_src:
-            logger.warning("B站音频解析：封面下载失败，使用占位图：%s", audio.cover_url)
+        async def build() -> str:
+            cover_src, avatar_src = await asyncio.gather(
+                self._client.fetch_image_data_uri(
+                    audio.cover_url, max_dimension=1280
+                ),
+                self._client.fetch_image_data_uri(
+                    audio.owner_face_url, max_dimension=160
+                ),
+            )
+            if not cover_src:
+                logger.warning("B站音频解析：封面下载失败，使用占位图：%s", audio.cover_url)
 
-        data = build_audio_card_context(
-            audio,
-            cover_src=cover_src,
-            avatar_src=avatar_src,
-            qr_src=make_qr_data_uri(audio.canonical_url),
-        )
-        image_path = await self.html_render(
-            self._audio_template,
-            data,
-            return_url=False,
-            options={
-                "type": "jpeg",
-                "quality": 90,
-                "full_page": True,
-                "animations": "disabled",
-                "caret": "hide",
-                "scale": "css",
-            },
-        )
-        self._store_card_cache_entry(cache_key, now, image_path, card_ttl)
-        return image_path
+            data = build_audio_card_context(
+                audio,
+                cover_src=cover_src,
+                avatar_src=avatar_src,
+                qr_src=make_qr_data_uri(audio.canonical_url),
+            )
+            return await self._render_html_card(self._audio_template, data)
+
+        return await self._render_card_with_cache(cache_key, card_ttl, build)
 
     async def _handle_content_card(
         self,
@@ -1021,48 +1292,17 @@ class BilibiliParserPlugin(Star):
                 )
 
     async def _get_content_info(self, resolved: ResolvedVideo):
-        """Fetch article/live/dynamic info with a bounded TTL cache.
-
-        与视频/音频一样做 inflight 去重：并发解析同一链接时只请求一次接口。
-        """
-        key = resolved.canonical_id
-        now = time.monotonic()
+        """Fetch article/live/dynamic info with a bounded TTL cache."""
         if resolved.kind == "live":
             # 直播状态变化很快，单独使用更短的缓存，避免查询到过期数据。
             ttl = self._config_int("live_cache_seconds", 60, 0, 3600)
         else:
             ttl = self._config_int("video_cache_seconds", 300, 0, 86400)
-
-        async with self._cache_lock:
-            cached = self._content_cache.get(key)
-            # 缓存按条目记录各自的过期时间：直播 60 秒、其他 300 秒，
-            # 用同一个 cutoff 会让直播刷新顺带清掉还没过期的专栏/动态缓存。
-            if cached and ttl > 0 and cached[1] > now:
-                return cached[2]
-            task = self._content_inflight.get(key)
-            if task is None:
-                task = asyncio.create_task(self._fetch_content_info(resolved))
-                self._content_inflight[key] = task
-
-        try:
-            info = await task
-            succeeded = True
-        except BaseException:
-            succeeded = False
-            raise
-        finally:
-            if task.done():
-                async with self._cache_lock:
-                    if self._content_inflight.get(key) is task:
-                        self._content_inflight.pop(key, None)
-                    if succeeded and ttl > 0:
-                        self._content_cache[key] = (
-                            time.monotonic(),
-                            time.monotonic() + ttl,
-                            info,
-                        )
-                        self._prune_content_cache()
-        return info
+        return await self._content_cache.get_or_fetch(
+            resolved.canonical_id,
+            ttl,
+            lambda: self._fetch_content_info(resolved),
+        )
 
     async def _fetch_content_info(self, resolved: ResolvedVideo):
         """Dispatch one content reference to its type-specific API call."""
@@ -1080,131 +1320,72 @@ class BilibiliParserPlugin(Star):
             return await self._client.fetch_collection_info(resolved)
         return await self._client.fetch_dynamic_info(resolved)
 
-    def _prune_content_cache(self) -> None:
-        now = time.monotonic()
-        self._content_cache = {
-            cache_key: entry
-            for cache_key, entry in self._content_cache.items()
-            if entry[1] > now
-        }
-        while len(self._content_cache) > 512:
-            oldest_key = min(
-                self._content_cache,
-                key=lambda cache_key: self._content_cache[cache_key][0],
-            )
-            self._content_cache.pop(oldest_key, None)
-
     async def _render_content_card(self, kind: str, info) -> str:
         cache_key = f"{kind}:{info.canonical_id}"
-        now = time.monotonic()
         if kind == "live":
             card_ttl = self._config_int("live_cache_seconds", 60, 0, 3600)
         else:
             card_ttl = self._config_int("card_cache_seconds", 300, 0, 3600)
-        cached_path = self._cached_card_path(cache_key)
-        if cached_path:
-            return cached_path
 
-        # UP 主名片没有封面，硬要渲染会出现“封面暂时无法加载”占位块。
-        cover_url = "" if kind == "user" else info.cover_url
-        # 只有内容本身确实带封面时才显示占位块；纯文字动态/专栏不应出现灰块。
-        has_cover = bool(cover_url)
-        avatar_url = (
-            getattr(info, "author_face_url", "")
-            or getattr(info, "owner_face_url", "")
-            or getattr(info, "face_url", "")
-        )
-        cover_src, avatar_src = await asyncio.gather(
-            self._client.fetch_image_data_uri(cover_url, max_dimension=1280),
-            self._client.fetch_image_data_uri(avatar_url, max_dimension=160),
-        )
-        if cover_url and not cover_src:
-            logger.warning("B站内容解析：封面下载失败，使用占位图：%s", cover_url)
+        async def build() -> str:
+            # UP 主名片没有封面，硬要渲染会出现“封面暂时无法加载”占位块。
+            cover_url = "" if kind == "user" else info.cover_url
+            # 只有内容本身确实带封面时才显示占位块；纯文字动态/专栏不应出现灰块。
+            has_cover = bool(cover_url)
+            avatar_url = (
+                getattr(info, "author_face_url", "")
+                or getattr(info, "owner_face_url", "")
+                or getattr(info, "face_url", "")
+            )
+            cover_src, avatar_src = await asyncio.gather(
+                self._client.fetch_image_data_uri(cover_url, max_dimension=1280),
+                self._client.fetch_image_data_uri(avatar_url, max_dimension=160),
+            )
+            if cover_url and not cover_src:
+                logger.warning("B站内容解析：封面下载失败，使用占位图：%s", cover_url)
 
-        if kind == "article":
-            data = build_article_card_context(
-                info,
-                cover_src=cover_src,
-                avatar_src=avatar_src,
-                qr_src=make_qr_data_uri(info.canonical_url),
-                has_cover=has_cover,
-            )
-        elif kind == "live":
-            data = build_live_card_context(
-                info,
-                cover_src=cover_src,
-                avatar_src=avatar_src,
-                qr_src=make_qr_data_uri(info.canonical_url),
-                has_cover=has_cover,
-            )
-        elif kind in {"ep", "ss"}:
-            data = build_bangumi_card_context(
-                info,
-                cover_src=cover_src,
-                avatar_src=avatar_src,
-                qr_src=make_qr_data_uri(info.canonical_url),
-                has_cover=has_cover,
-            )
-        elif kind == "user":
-            data = build_user_card_context(
-                info,
-                avatar_src=avatar_src,
-                qr_src=make_qr_data_uri(info.canonical_url),
-            )
-        elif kind == "favlist":
-            data = build_favlist_card_context(
-                info,
-                cover_src=cover_src,
-                avatar_src=avatar_src,
-                qr_src=make_qr_data_uri(info.canonical_url),
-                has_cover=has_cover,
-            )
-        elif kind == "season":
-            data = build_collection_card_context(
-                info,
-                cover_src=cover_src,
-                avatar_src=avatar_src,
-                qr_src=make_qr_data_uri(info.canonical_url),
-                has_cover=has_cover,
-            )
-        else:
-            gallery_srcs: list[str] = []
-            # 转发动态的封面可能来自被转发的原文，图集取剩余图片时也要照顾到。
-            gallery_urls = info.images[1:] if info.images else info.forward_images[1:]
-            if gallery_urls:
-                gallery_srcs = [
-                    src
-                    for src in await asyncio.gather(
-                        *(
-                            self._client.fetch_image_data_uri(url, max_dimension=640)
-                            for url in gallery_urls[:8]
+            qr_src = make_qr_data_uri(info.canonical_url)
+            standard_builder = _STANDARD_CONTENT_CONTEXT_BUILDERS.get(kind)
+            if standard_builder is not None:
+                data = standard_builder(
+                    info,
+                    cover_src=cover_src,
+                    avatar_src=avatar_src,
+                    qr_src=qr_src,
+                    has_cover=has_cover,
+                )
+            elif kind == "user":
+                data = build_user_card_context(
+                    info,
+                    avatar_src=avatar_src,
+                    qr_src=qr_src,
+                )
+            else:
+                gallery_srcs: list[str] = []
+                # 转发动态的封面可能来自被转发的原文，图集取剩余图片时也要照顾到。
+                gallery_urls = info.images[1:] if info.images else info.forward_images[1:]
+                if gallery_urls:
+                    gallery_srcs = [
+                        src
+                        for src in await asyncio.gather(
+                            *(
+                                self._client.fetch_image_data_uri(url, max_dimension=640)
+                                for url in gallery_urls[:8]
+                            )
                         )
-                    )
-                    if src
-                ]
-            data = build_dynamic_card_context(
-                info,
-                cover_src=cover_src,
-                avatar_src=avatar_src,
-                qr_src=make_qr_data_uri(info.canonical_url),
-                gallery_srcs=gallery_srcs,
-                has_cover=has_cover,
-            )
-        image_path = await self.html_render(
-            self._content_template,
-            data,
-            return_url=False,
-            options={
-                "type": "jpeg",
-                "quality": 90,
-                "full_page": True,
-                "animations": "disabled",
-                "caret": "hide",
-                "scale": "css",
-            },
-        )
-        self._store_card_cache_entry(cache_key, now, image_path, card_ttl)
-        return image_path
+                        if src
+                    ]
+                data = build_dynamic_card_context(
+                    info,
+                    cover_src=cover_src,
+                    avatar_src=avatar_src,
+                    qr_src=qr_src,
+                    gallery_srcs=gallery_srcs,
+                    has_cover=has_cover,
+                )
+            return await self._render_html_card(self._content_template, data)
+
+        return await self._render_card_with_cache(cache_key, card_ttl, build)
 
     @staticmethod
     def _content_type_label(kind: str) -> str:
@@ -1235,22 +1416,45 @@ class BilibiliParserPlugin(Star):
             return build_collection_text_fallback(info)
         return build_dynamic_text_fallback(info)
 
-    def _prune_cache(self, ttl: int) -> None:
-        """Bound the in-memory video-info cache to 512 entries."""
-        if len(self._cache) <= 512:
-            return
-        cutoff = time.monotonic() - ttl
-        self._cache = {
-            cache_key: entry
-            for cache_key, entry in self._cache.items()
-            if entry[0] >= cutoff
-        }
-        while len(self._cache) > 512:
-            oldest_key = min(
-                self._cache,
-                key=lambda cache_key: self._cache[cache_key][0],
-            )
-            self._cache.pop(oldest_key, None)
+    async def _render_html_card(self, template: str, data: dict[str, Any]) -> str:
+        return await self.html_render(
+            template,
+            data,
+            return_url=False,
+            options=dict(_CARD_RENDER_OPTIONS),
+        )
+
+    async def _render_card_with_cache(
+        self,
+        cache_key: str,
+        card_ttl: int,
+        builder: Callable[[], Any],
+    ) -> str:
+        """Render a card image with TTL caching and concurrent-render coalescing."""
+        async with self._card_render_lock:
+            cached_path = self._cached_card_path(cache_key)
+            if cached_path:
+                return cached_path
+            task = self._card_render_inflight.get(cache_key)
+            if task is None:
+                task = asyncio.create_task(builder())
+                self._card_render_inflight[cache_key] = task
+
+        succeeded = False
+        image_path = ""
+        try:
+            image_path = await task
+            succeeded = True
+        finally:
+            if task.done():
+                async with self._card_render_lock:
+                    if self._card_render_inflight.get(cache_key) is task:
+                        self._card_render_inflight.pop(cache_key, None)
+                    if succeeded and image_path:
+                        self._store_card_cache_entry(
+                            cache_key, time.monotonic(), image_path, card_ttl
+                        )
+        return image_path
 
     def _prune_card_cache(self) -> None:
         """Drop expired rendered cards and delete their files."""
@@ -1996,52 +2200,38 @@ class BilibiliParserPlugin(Star):
 
     async def _render_card(self, video: VideoInfo, page: int = 1) -> str:
         cache_key = self._card_cache_key(video, page)
-        now = time.monotonic()
         card_ttl = self._config_int("card_cache_seconds", 300, 0, 3600)
-        cached_path = self._cached_card_path(cache_key)
-        if cached_path:
-            return cached_path
-        avatar_urls = [video.owner_face_url]
-        for comment in video.featured_comments:
-            avatar_urls.append(comment.author_face_url)
-            avatar_urls.extend(reply.author_face_url for reply in comment.replies)
-        unique_avatar_urls = list(dict.fromkeys(url for url in avatar_urls if url))
-        image_sources = await asyncio.gather(
-            self._client.fetch_image_data_uri(
-                video.cover_url, max_dimension=1280
-            ),
-            *(
-                self._client.fetch_image_data_uri(url, max_dimension=160)
-                for url in unique_avatar_urls
-            ),
-        )
-        cover_src = image_sources[0]
-        if not cover_src:
-            logger.warning("B站视频解析：封面下载失败，使用占位图：%s", video.cover_url)
-        avatar_sources = dict(zip(unique_avatar_urls, image_sources[1:]))
-        data = build_card_context(
-            video,
-            cover_src=cover_src,
-            avatar_src=avatar_sources.get(video.owner_face_url, ""),
-            comment_avatar_srcs=avatar_sources,
-            qr_src=make_qr_data_uri(video.canonical_url),
-            current_page=page,
-        )
-        image_path = await self.html_render(
-            self._template,
-            data,
-            return_url=False,
-            options={
-                "type": "jpeg",
-                "quality": 90,
-                "full_page": True,
-                "animations": "disabled",
-                "caret": "hide",
-                "scale": "css",
-            },
-        )
-        self._store_card_cache_entry(cache_key, now, image_path, card_ttl)
-        return image_path
+
+        async def build() -> str:
+            avatar_urls = [video.owner_face_url]
+            for comment in video.featured_comments:
+                avatar_urls.append(comment.author_face_url)
+                avatar_urls.extend(reply.author_face_url for reply in comment.replies)
+            unique_avatar_urls = list(dict.fromkeys(url for url in avatar_urls if url))
+            image_sources = await asyncio.gather(
+                self._client.fetch_image_data_uri(
+                    video.cover_url, max_dimension=1280
+                ),
+                *(
+                    self._client.fetch_image_data_uri(url, max_dimension=160)
+                    for url in unique_avatar_urls
+                ),
+            )
+            cover_src = image_sources[0]
+            if not cover_src:
+                logger.warning("B站视频解析：封面下载失败，使用占位图：%s", video.cover_url)
+            avatar_sources = dict(zip(unique_avatar_urls, image_sources[1:]))
+            data = build_card_context(
+                video,
+                cover_src=cover_src,
+                avatar_src=avatar_sources.get(video.owner_face_url, ""),
+                comment_avatar_srcs=avatar_sources,
+                qr_src=make_qr_data_uri(video.canonical_url),
+                current_page=page,
+            )
+            return await self._render_html_card(self._template, data)
+
+        return await self._render_card_with_cache(cache_key, card_ttl, build)
 
     @staticmethod
     def _with_source_link(text: str, item: Any) -> str:
@@ -2563,38 +2753,28 @@ class BilibiliParserPlugin(Star):
         return default if value is None else str(value)
 
     async def terminate(self) -> None:
-        for task in self._inflight.values():
+        await self._video_cache.cancel_all()
+        await self._audio_cache.cancel_all()
+        await self._content_cache.cancel_all()
+        for task in self._card_render_inflight.values():
             if not task.done():
                 task.cancel()
-        if self._inflight:
-            await asyncio.gather(*self._inflight.values(), return_exceptions=True)
-        self._inflight.clear()
-        for task in self._audio_inflight.values():
-            if not task.done():
-                task.cancel()
-        if self._audio_inflight:
-            await asyncio.gather(*self._audio_inflight.values(), return_exceptions=True)
-        self._audio_inflight.clear()
-        for task in self._content_inflight.values():
-            if not task.done():
-                task.cancel()
-        if self._content_inflight:
+        if self._card_render_inflight:
             await asyncio.gather(
-                *self._content_inflight.values(), return_exceptions=True
+                *self._card_render_inflight.values(), return_exceptions=True
             )
-        self._content_inflight.clear()
-        if self._live_monitor_task is not None:
-            self._live_monitor_task.cancel()
-            try:
-                await self._live_monitor_task
-            except asyncio.CancelledError:
-                pass
-            self._live_monitor_task = None
+        self._card_render_inflight.clear()
+        for task_attr in ("_live_monitor_task", "_cookie_refresh_task", "_qr_login_task"):
+            bg_task = getattr(self, task_attr)
+            if bg_task is not None:
+                bg_task.cancel()
+                try:
+                    await bg_task
+                except asyncio.CancelledError:
+                    pass
+                setattr(self, task_attr, None)
         self._pending_downloads.clear()
         self._download_jobs.clear()
-        self._cache.clear()
-        self._audio_cache.clear()
-        self._content_cache.clear()
         self._summary_cache.clear()
         self._live_status_cache.clear()
         # 渲染出来的长图存在磁盘上，只清字典会把文件留在 AstrBot 的渲染目录里。

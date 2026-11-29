@@ -104,7 +104,8 @@ class MainHandlerContractTests(unittest.TestCase):
         self.assertIn("StarTools.get_data_dir", source)
         self.assertIn("live_subscriptions.json", source)
         # 终止时要停掉监控任务。
-        self.assertIn("self._live_monitor_task.cancel()", source)
+        self.assertIn('"_live_monitor_task"', source)
+        self.assertIn("bg_task.cancel()", source)
 
     def test_audio_download_shares_the_download_state_machine(self):
         source_path = Path(__file__).parents[1] / "main.py"
@@ -149,7 +150,7 @@ class MainHandlerContractTests(unittest.TestCase):
         self.assertIn("def _embedded_reference", client_source)
         self.assertIn("_extract_meta_urls", client_source)
         self.assertIn("_extract_initial_state", client_source)
-        self.assertIn("def _prune_cache", source_path.read_text(encoding="utf-8"))
+        self.assertIn("AsyncTTLCache", source_path.read_text(encoding="utf-8"))
 
     def test_ai_summary_prefers_public_subtitles_without_metadata_fallback(self):
         source_path = Path(__file__).parents[1] / "main.py"
@@ -166,7 +167,7 @@ class MainHandlerContractTests(unittest.TestCase):
         self.assertIn("（中间字幕已省略）", client_source)
         self.assertIn("bilibili_sessdata", source)
         self.assertIn("include_bilibili_cookie=True", client_source)
-        self.assertIn('headers = {"Cookie": f"SESSDATA={self._sessdata}"}', client_source)
+        self.assertIn('headers = {"Cookie": cookie_header}', client_source)
         self.assertIn("enable_voice_transcription", source)
         self.assertIn("faster_whisper", source)
         self.assertIn("shutil.rmtree(download_dir, ignore_errors=True)", source)

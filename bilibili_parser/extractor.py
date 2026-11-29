@@ -21,6 +21,7 @@ ReferenceKind = Literal[
     "favlist",
     "season",
     "url",
+    "title_search",
 ]
 
 _BVID_RE = re.compile(r"(?<![0-9A-Za-z])BV[0-9A-Za-z]{10}(?![0-9A-Za-z])", re.I)
@@ -80,6 +81,8 @@ class VideoReference:
             return f"fav{self.value}"
         if self.kind == "season":
             return f"season{self.value}"
+        if self.kind == "title_search":
+            return f"title:{self.value}"
         return self.value
 
 
@@ -154,6 +157,20 @@ def _iter_strings(value: Any, *, depth: int = 0, seen: set[int] | None = None) -
     attributes = getattr(value, "__dict__", None)
     if isinstance(attributes, dict):
         yield from _iter_strings(attributes, depth=depth + 1, seen=seen)
+
+    # 兼容 dataclass(slots=True) / 普通 __slots__ 消息组件对象。
+    for cls in type(value).__mro__:
+        slots = getattr(cls, "__slots__", ())
+        if isinstance(slots, str):
+            slots = (slots,)
+        for slot in slots:
+            if slot.startswith("__"):
+                continue
+            try:
+                slot_val = getattr(value, slot)
+            except AttributeError:
+                continue
+            yield from _iter_strings(slot_val, depth=depth + 1, seen=seen)
 
 
 def _reference_from_uri(
@@ -409,4 +426,175 @@ def extract_video_references(*payloads: Any) -> list[VideoReference]:
         for value in _iter_strings(payload):
             _collect_references_from_string(value, "message", references, seen)
     return references
+
+
+_BILIBILI_CARD_SOURCES = frozenset({"哔哩哔哩", "bilibili", "b站"})
+_BILIBILI_MINIAPP_APPID = "1109937557"
+_BILIBILI_MINIAPP_LOGO_TOKEN = "432b76be3a548fc128acaa6c1ec90131"
+_CARD_FIELD_RE = re.compile(r"^\s*([A-Za-z_]+|摘要)\s*[:：]\s*(.+?)\s*$")
+_MINIAPP_PROMPT_PREFIX_RE = re.compile(r"^\s*\[QQ小程序\]\s*", re.IGNORECASE)
+
+
+def _is_bilibili_source(value: str) -> bool:
+    normalized = str(value or "").strip().lower()
+    return normalized in _BILIBILI_CARD_SOURCES or "哔哩哔哩" in normalized
+
+
+def _extract_title_from_card_text(text: str) -> str | None:
+    """Parse AstrBot/qq_official formatted QQ mini-program card summaries."""
+    if not text:
+        return None
+    has_card_marker = (
+        "[卡片消息]" in text
+        or "[QQ小程序]" in text
+        or _BILIBILI_MINIAPP_LOGO_TOKEN in text
+    )
+    if not has_card_marker:
+        return None
+
+    fields: dict[str, str] = {}
+    for line in text.splitlines():
+        match = _CARD_FIELD_RE.match(line)
+        if not match:
+            continue
+        key = match.group(1).strip().lower()
+        val = match.group(2).strip()
+        if val and key not in fields:
+            fields[key] = val
+
+    is_bili = (
+        _is_bilibili_source(fields.get("source", ""))
+        or _BILIBILI_MINIAPP_LOGO_TOKEN in fields.get("source_logo", "")
+    )
+    if not is_bili:
+        return None
+
+    for candidate_key in ("title", "desc"):
+        candidate = fields.get(candidate_key, "").strip()
+        if candidate and not _is_bilibili_source(candidate):
+            return candidate
+
+    summary = fields.get("摘要", "")
+    if summary:
+        stripped = _MINIAPP_PROMPT_PREFIX_RE.sub("", summary).strip()
+        if stripped and not _is_bilibili_source(stripped):
+            return stripped
+    return None
+
+
+def _extract_title_from_card_dict(
+    data: Any, *, depth: int = 0, seen: set[int] | None = None
+) -> str | None:
+    """Extract a video title from structured QQ mini-program JSON/dict payloads."""
+    if data is None or depth > 7:
+        return None
+    if seen is None:
+        seen = set()
+    obj_id = id(data)
+    if obj_id in seen:
+        return None
+    seen.add(obj_id)
+
+    if isinstance(data, str):
+        stripped = data.strip()
+        if stripped.startswith(("{", "[")):
+            try:
+                decoded = json.loads(stripped)
+            except (json.JSONDecodeError, TypeError):
+                return _extract_title_from_card_text(data)
+            return _extract_title_from_card_dict(decoded, depth=depth + 1, seen=seen)
+        return _extract_title_from_card_text(data)
+
+    if isinstance(data, dict):
+        # 1) QQ 小程序标准结构：meta.detail_1 (appid=1109937557 / title=哔哩哔哩, desc=视频标题)
+        appid = str(data.get("appid") or "").strip()
+        title = str(data.get("title") or "").strip()
+        desc = str(data.get("desc") or "").strip()
+        source = str(data.get("source") or "").strip()
+        icon = str(data.get("icon") or data.get("source_logo") or "").strip()
+
+        if appid == _BILIBILI_MINIAPP_APPID or _BILIBILI_MINIAPP_LOGO_TOKEN in icon:
+            if desc and not _is_bilibili_source(desc):
+                return desc
+            if title and not _is_bilibili_source(title):
+                return title
+
+        if _is_bilibili_source(source) and (title or desc):
+            candidate = title if (title and not _is_bilibili_source(title)) else desc
+            if candidate and not _is_bilibili_source(candidate):
+                return candidate
+
+        if _is_bilibili_source(title) and desc and not _is_bilibili_source(desc):
+            return desc
+
+        # 2) prompt 兜底（如 app=com.tencent.miniapp_01 时顶层有 prompt="[QQ小程序]标题"）
+        for item in data.values():
+            found = _extract_title_from_card_dict(item, depth=depth + 1, seen=seen)
+            if found:
+                return found
+
+        prompt = str(data.get("prompt") or "").strip()
+        if prompt and _MINIAPP_PROMPT_PREFIX_RE.match(prompt):
+            raw_json = json.dumps(data, ensure_ascii=False)
+            if (
+                _BILIBILI_MINIAPP_APPID in raw_json
+                or "哔哩哔哩" in raw_json
+                or _BILIBILI_MINIAPP_LOGO_TOKEN in raw_json
+            ):
+                stripped = _MINIAPP_PROMPT_PREFIX_RE.sub("", prompt).strip()
+                if stripped and not _is_bilibili_source(stripped):
+                    return stripped
+        return None
+
+    if isinstance(data, (list, tuple)):
+        for item in data:
+            found = _extract_title_from_card_dict(item, depth=depth + 1, seen=seen)
+            if found:
+                return found
+        return None
+
+    model_dump = getattr(data, "model_dump", None)
+    if callable(model_dump):
+        try:
+            return _extract_title_from_card_dict(
+                model_dump(), depth=depth + 1, seen=seen
+            )
+        except Exception:
+            pass
+
+    attributes = getattr(data, "__dict__", None)
+    if isinstance(attributes, dict):
+        found = _extract_title_from_card_dict(attributes, depth=depth + 1, seen=seen)
+        if found:
+            return found
+
+    for cls in type(data).__mro__:
+        slots = getattr(cls, "__slots__", ())
+        if isinstance(slots, str):
+            slots = (slots,)
+        for slot in slots:
+            if slot.startswith("__"):
+                continue
+            try:
+                slot_val = getattr(data, slot)
+            except AttributeError:
+                continue
+            found = _extract_title_from_card_dict(slot_val, depth=depth + 1, seen=seen)
+            if found:
+                return found
+    return None
+
+
+def extract_bilibili_card_title(*payloads: Any) -> str | None:
+    """Extract video title from a URL-less Bilibili QQ mini-program card.
+
+    QQ 官方机器人（qq_official）收到的 B 站小程序卡片通常不包含 b23.tv / BV 链接，
+    只提供 source=哔哩哔哩 和 title=<视频标题>。本函数仅识别带有明确卡片特征的
+    B 站小程序消息，避免误触发普通聊天。
+    """
+    for payload in payloads:
+        found = _extract_title_from_card_dict(payload)
+        if found:
+            return found
+    return None
 

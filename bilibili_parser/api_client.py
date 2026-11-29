@@ -2,14 +2,18 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from difflib import SequenceMatcher
+import html
 import json
 import logging
 import random
 import re
+import time
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 from urllib.parse import urljoin, urlparse, urlsplit, urlunsplit
 
 import aiohttp
@@ -20,8 +24,8 @@ from .models import (
     ArticleInfo,
     AudioInfo,
     BangumiInfo,
-    CommentReply,
     CollectionInfo,
+    CommentReply,
     DynamicInfo,
     FavListInfo,
     FeaturedComment,
@@ -38,6 +42,7 @@ from .models import (
     user_from_card_data,
     video_from_view_data,
 )
+from .wbi import mixin_key_from_urls, sign_wbi_params
 from .yaohud import YAO_HUD_ENDPOINT, find_direct_media_url, is_allowed_media_url
 
 
@@ -198,11 +203,174 @@ def _embedded_reference(body: str) -> VideoReference | None:
     return None
 
 
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_TITLE_NORM_STRIP_RE = re.compile(r'[\s“”‘’"\'「」『』【】《》]+')
+_TRAILING_ELLIPSIS_RE = re.compile(r"(?:\.{3,}|…+)\s*$")
+
+
+def _clean_search_title(raw: str) -> str:
+    return html.unescape(_HTML_TAG_RE.sub("", str(raw or ""))).strip()
+
+
+def _normalize_title_for_match(title: str) -> str:
+    return _TITLE_NORM_STRIP_RE.sub("", title).lower()
+
+
+def _pick_best_video_search_match(
+    query_title: str, items: list[Any]
+) -> str | None:
+    """Pick the most likely BVID from Bilibili video search results."""
+    clean_query = str(query_title or "").strip()
+    if not clean_query:
+        return None
+    truncated = bool(_TRAILING_ELLIPSIS_RE.search(clean_query))
+    query_without_ellipsis = _TRAILING_ELLIPSIS_RE.sub("", clean_query).strip()
+    norm_query = _normalize_title_for_match(query_without_ellipsis or clean_query)
+    if not norm_query:
+        return None
+
+    best_score: tuple[float, float, int] | None = None
+    best_bvid: str | None = None
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        bvid = str(item.get("bvid") or "").strip()
+        if not re.fullmatch(r"BV[0-9A-Za-z]{10}", bvid):
+            continue
+        candidate_title = _clean_search_title(item.get("title") or "")
+        if not candidate_title:
+            continue
+        norm_candidate = _normalize_title_for_match(candidate_title)
+        if not norm_candidate:
+            continue
+
+        ratio = SequenceMatcher(None, norm_query, norm_candidate).ratio()
+        tier = 0.0
+        if candidate_title == clean_query:
+            tier = 3.0
+        elif norm_candidate == norm_query:
+            tier = 2.0
+        elif (truncated or len(norm_query) >= 10) and norm_candidate.startswith(
+            norm_query
+        ):
+            tier = 1.5
+        elif ratio >= 0.72:
+            tier = 1.0
+        else:
+            continue
+
+        try:
+            play = int(item.get("play") or 0)
+        except (TypeError, ValueError):
+            play = 0
+        score = (tier, ratio, play)
+        if best_score is None or score > best_score:
+            best_score = score
+            best_bvid = bvid
+    return best_bvid
+
+
 class BilibiliApiClient:
-    def __init__(self, timeout_seconds: float = 15, sessdata: str = "") -> None:
+    def __init__(
+        self,
+        timeout_seconds: float = 15,
+        sessdata: str = "",
+        *,
+        bili_jct: str = "",
+        dedeuserid: str = "",
+    ) -> None:
         self.timeout_seconds = max(float(timeout_seconds), 3.0)
         self._sessdata = self._normalize_sessdata(sessdata)
+        self._bili_jct = self._normalize_cookie_token(bili_jct, "bili_jct")
+        self._dedeuserid = self._normalize_cookie_token(dedeuserid, "DedeUserID")
+        self._buvid3: str = ""
+        self._buvid4: str = ""
+        self._buvid_fetched_at: float = 0.0
+        self._buvid_lock = asyncio.Lock()
+        self._wbi_mixin_key: str = ""
+        self._wbi_fetched_at: float = 0.0
+        self._wbi_lock = asyncio.Lock()
         self._session: aiohttp.ClientSession | None = None
+
+    def set_credentials(
+        self,
+        sessdata: str,
+        *,
+        bili_jct: str = "",
+        dedeuserid: str = "",
+    ) -> None:
+        """Update Bilibili cookies at runtime after QR login or auto-refresh."""
+        self._sessdata = self._normalize_sessdata(sessdata)
+        self._bili_jct = self._normalize_cookie_token(bili_jct, "bili_jct")
+        self._dedeuserid = self._normalize_cookie_token(dedeuserid, "DedeUserID")
+
+    def _cookie_header(self) -> str:
+        parts: list[str] = []
+        if self._sessdata:
+            parts.append(f"SESSDATA={self._sessdata}")
+        if self._bili_jct:
+            parts.append(f"bili_jct={self._bili_jct}")
+        if self._dedeuserid:
+            parts.append(f"DedeUserID={self._dedeuserid}")
+        if self._buvid3:
+            parts.append(f"buvid3={self._buvid3}")
+        if self._buvid4:
+            parts.append(f"buvid4={self._buvid4}")
+        return "; ".join(parts)
+
+    async def _ensure_buvid(self) -> None:
+        """Lazily fetch and cache buvid3/buvid4 to avoid Bilibili -412 risk control."""
+        now = time.monotonic()
+        if self._buvid3 and now - self._buvid_fetched_at < 12 * 3600:
+            return
+        async with self._buvid_lock:
+            now = time.monotonic()
+            if self._buvid3 and now - self._buvid_fetched_at < 12 * 3600:
+                return
+            try:
+                data = await self._get_json_url(f"{API_BASE}/x/frontend/finger/spi")
+            except BilibiliApiError:
+                return
+            payload = data.get("data") if isinstance(data, dict) else None
+            if isinstance(payload, dict):
+                b3 = self._normalize_cookie_token(str(payload.get("b_3") or ""), "buvid3")
+                b4 = self._normalize_cookie_token(str(payload.get("b_4") or ""), "buvid4")
+                if b3:
+                    self._buvid3 = b3
+                    self._buvid4 = b4
+                    self._buvid_fetched_at = time.monotonic()
+
+    async def _get_wbi_mixin_key(self) -> str:
+        """Fetch and cache the daily WBI mixin key from /x/web-interface/nav."""
+        now = time.monotonic()
+        if self._wbi_mixin_key and now - self._wbi_fetched_at < 6 * 3600:
+            return self._wbi_mixin_key
+        async with self._wbi_lock:
+            now = time.monotonic()
+            if self._wbi_mixin_key and now - self._wbi_fetched_at < 6 * 3600:
+                return self._wbi_mixin_key
+            try:
+                data = await self._get_json_url(
+                    f"{API_BASE}/x/web-interface/nav",
+                    include_bilibili_cookie=True,
+                )
+            except BilibiliApiError:
+                return ""
+            nav_data = data.get("data") if isinstance(data, dict) else None
+            wbi_img = nav_data.get("wbi_img") if isinstance(nav_data, dict) else None
+            if not isinstance(wbi_img, dict):
+                return ""
+            mixin = mixin_key_from_urls(
+                str(wbi_img.get("img_url") or ""),
+                str(wbi_img.get("sub_url") or ""),
+            )
+            if mixin:
+                self._wbi_mixin_key = mixin
+                self._wbi_fetched_at = time.monotonic()
+            return mixin
+
+    async def get_session(self) -> aiohttp.ClientSession:
+        return await self._get_session()
 
     async def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
@@ -230,6 +398,8 @@ class BilibiliApiClient:
     async def resolve_reference(self, reference: VideoReference) -> ResolvedVideo:
         if reference.kind in _TYPED_KINDS:
             return ResolvedVideo(reference.kind, reference.value)
+        if reference.kind == "title_search":
+            return await self.search_video_by_title(reference.value)
 
         current = reference.value
         for _ in range(6):
@@ -267,6 +437,39 @@ class BilibiliApiClient:
             break
 
         raise BilibiliApiError("没有从链接中找到有效的 B 站内容编号")
+
+    async def search_video_by_title(self, title: str) -> ResolvedVideo:
+        """Resolve a URL-less QQ mini-program Bilibili card by searching its title."""
+        query = str(title or "").strip()
+        if not query:
+            raise BilibiliApiError("B 站小程序卡片标题为空")
+        await self._ensure_buvid()
+
+        candidates = [query]
+        cleaned_query = _TRAILING_ELLIPSIS_RE.sub("", query).strip("“”‘’\"' ")
+        if cleaned_query and cleaned_query != query:
+            candidates.append(cleaned_query)
+
+        last_error: BilibiliApiError | None = None
+        for keyword in candidates:
+            try:
+                payload = await self._get_api_json(
+                    "/x/web-interface/search/type",
+                    {"search_type": "video", "keyword": keyword, "page": 1},
+                )
+            except BilibiliApiError as exc:
+                last_error = exc
+                continue
+            items = payload.get("result")
+            if not isinstance(items, list) or not items:
+                continue
+            bvid = _pick_best_video_search_match(query, items)
+            if bvid:
+                return ResolvedVideo("bvid", bvid)
+
+        if last_error is not None:
+            raise last_error
+        raise BilibiliApiError(f"未能在 B 站找到与小程序卡片标题匹配的视频：{query}")
 
     async def fetch_video_info(self, resolved: ResolvedVideo) -> VideoInfo:
         params = {"bvid": resolved.value} if resolved.kind == "bvid" else {"aid": resolved.value}
@@ -528,8 +731,12 @@ class BilibiliApiClient:
     async def _get_page_text(self, url: str) -> str:
         """Fetch a Bilibili page body as text (for server-rendered data)."""
         session = await self._get_session()
+        headers: dict[str, str] | None = None
+        cookie_header = self._cookie_header()
+        if cookie_header:
+            headers = {"Cookie": cookie_header}
         try:
-            async with session.get(url) as response:
+            async with session.get(url, headers=headers) as response:
                 if response.status >= 400:
                     raise BilibiliApiError(
                         f"页面请求失败（HTTP {response.status}）"
@@ -577,12 +784,22 @@ class BilibiliApiClient:
         return self._fit_subtitle_text("\n\n".join(sections), max_chars)
 
     async def _fetch_public_subtitle_for_cid(self, aid: int, cid: int) -> str:
-        try:
-            player = await self._get_api_json(
-                "/x/player/v2", {"aid": aid, "cid": cid}
-            )
-        except BilibiliApiError:
-            return ""
+        player: dict[str, Any] | None = None
+        # B 站已逐步将 AI 字幕接口迁移至 WBI 签名版 /x/player/wbi/v2，优先尝试并在失败时回退旧接口。
+        mixin_key = await self._get_wbi_mixin_key()
+        if mixin_key:
+            try:
+                signed = sign_wbi_params({"aid": aid, "cid": cid}, mixin_key)
+                player = await self._get_api_json("/x/player/wbi/v2", signed)
+            except BilibiliApiError:
+                player = None
+        if player is None:
+            try:
+                player = await self._get_api_json(
+                    "/x/player/v2", {"aid": aid, "cid": cid}
+                )
+            except BilibiliApiError:
+                return ""
 
         subtitle = player.get("subtitle") if isinstance(player, dict) else None
         entries = subtitle.get("subtitles") if isinstance(subtitle, dict) else None
@@ -736,22 +953,13 @@ class BilibiliApiClient:
                 continue
 
             try:
-                with Image.open(BytesIO(content)) as source:
-                    source.load()
-                    image = ImageOps.exif_transpose(source)
-                    image.thumbnail((max_dimension, max_dimension), Image.Resampling.LANCZOS)
-                    if image.mode in {"RGBA", "LA"}:
-                        background = Image.new("RGB", image.size, "white")
-                        background.paste(image, mask=image.getchannel("A"))
-                        image = background
-                    elif image.mode != "RGB":
-                        image = image.convert("RGB")
-                    normalized = BytesIO()
-                    image.save(normalized, format="JPEG", quality=90)
+                normalized_bytes = await asyncio.to_thread(
+                    self._normalize_image_bytes, content, max_dimension
+                )
             except Exception as exc:
                 failures.append(f"解码失败：{type(exc).__name__}")
                 continue
-            encoded = base64.b64encode(normalized.getvalue()).decode("ascii")
+            encoded = base64.b64encode(normalized_bytes).decode("ascii")
             return f"data:image/jpeg;base64,{encoded}"
 
         logger.warning(
@@ -942,8 +1150,10 @@ class BilibiliApiClient:
     ) -> dict[str, Any]:
         session = await self._get_session()
         headers: dict[str, str] | None = None
-        if include_bilibili_cookie and self._sessdata:
-            headers = {"Cookie": f"SESSDATA={self._sessdata}"}
+        if include_bilibili_cookie:
+            cookie_header = self._cookie_header()
+            if cookie_header:
+                headers = {"Cookie": cookie_header}
         try:
             async with session.get(url, params=params, headers=headers) as response:
                 if response.status >= 400:
@@ -980,14 +1190,35 @@ class BilibiliApiClient:
             raise BilibiliApiError("拒绝访问非 B 站链接")
 
     @staticmethod
+    def _normalize_image_bytes(content: bytes, max_dimension: int) -> bytes:
+        with Image.open(BytesIO(content)) as source:
+            source.load()
+            image = ImageOps.exif_transpose(source)
+            image.thumbnail((max_dimension, max_dimension), Image.Resampling.LANCZOS)
+            if image.mode in {"RGBA", "LA"}:
+                background = Image.new("RGB", image.size, "white")
+                background.paste(image, mask=image.getchannel("A"))
+                image = background
+            elif image.mode != "RGB":
+                image = image.convert("RGB")
+            normalized = BytesIO()
+            image.save(normalized, format="JPEG", quality=90)
+            return normalized.getvalue()
+
+    @staticmethod
     def _normalize_sessdata(value: str) -> str:
         """Accept a SESSDATA value without ever forwarding it to non-Bili hosts."""
-        sessdata = str(value or "").strip()
-        if sessdata.startswith("SESSDATA="):
-            sessdata = sessdata[len("SESSDATA=") :].split(";", 1)[0].strip()
-        if "\r" in sessdata or "\n" in sessdata:
+        return BilibiliApiClient._normalize_cookie_token(value, "SESSDATA")
+
+    @staticmethod
+    def _normalize_cookie_token(value: str, name: str) -> str:
+        token = str(value or "").strip()
+        prefix = f"{name}="
+        if token.startswith(prefix):
+            token = token[len(prefix) :].split(";", 1)[0].strip()
+        if "\r" in token or "\n" in token:
             return ""
-        return sessdata
+        return token
 
     @staticmethod
     def _host_has_suffix(url: str, suffixes: tuple[str, ...]) -> bool:

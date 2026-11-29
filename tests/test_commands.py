@@ -5,6 +5,7 @@ from bilibili_parser.commands import (
     is_download_cancel_command,
     is_download_status_command,
     live_room_id_from_target,
+    parse_auth_command,
     parse_download_command,
     parse_live_monitor_command,
     parse_live_query_command,
@@ -180,6 +181,27 @@ class ParseLiveMonitorCommandTests(unittest.TestCase):
 
     def test_empty_keyword_disables_the_command(self):
         self.assertIsNone(parse_live_monitor_command("开播提醒 订阅 6", ""))
+
+
+class ParseAuthCommandTests(unittest.TestCase):
+    def test_bare_keyword_and_help(self):
+        self.assertEqual(parse_auth_command("B站登录", "B站登录"), "help")
+        self.assertEqual(parse_auth_command("B站登录 帮助", "B站登录"), "help")
+        self.assertEqual(parse_auth_command("B站登录 help", "B站登录"), "help")
+
+    def test_subcommands(self):
+        self.assertEqual(parse_auth_command("B站登录 扫码", "B站登录"), "login")
+        self.assertEqual(parse_auth_command("B站登录 login", "B站登录"), "login")
+        self.assertEqual(parse_auth_command("B站登录 状态", "B站登录"), "status")
+        self.assertEqual(parse_auth_command("B站登录 刷新", "B站登录"), "refresh")
+        self.assertEqual(parse_auth_command("B站登录 退出", "B站登录"), "logout")
+
+    def test_casual_chat_is_not_intercepted(self):
+        self.assertIsNone(parse_auth_command("B站登录不上了怎么办", "B站登录"))
+        self.assertIsNone(parse_auth_command("随便聊聊", "B站登录"))
+
+    def test_empty_keyword_disables_the_command(self):
+        self.assertIsNone(parse_auth_command("B站登录 扫码", ""))
 
 
 if __name__ == "__main__":

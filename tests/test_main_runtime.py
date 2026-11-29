@@ -818,5 +818,130 @@ class LiveNoticeExtraTests(unittest.TestCase):
         self.assertEqual(plugin.context.sent, [])
 
 
+class _AdminFakeEvent(FakeEvent):
+    def is_admin(self):
+        return True
+
+
+class AuthCommandRuntimeTests(unittest.TestCase):
+    def test_non_admin_is_rejected(self):
+        async def run():
+            plugin = make_plugin()
+            event = FakeEvent("B站登录 状态")
+            results = [r async for r in plugin.on_message(event)]
+            await plugin.terminate()
+            return event, results
+
+        event, results = asyncio.run(run())
+        self.assertTrue(event.stopped)
+        self.assertEqual(results, ["仅管理员可使用 B 站登录管理命令。"])
+
+    def test_admin_qr_login_refresh_and_logout_lifecycle(self):
+        from bilibili_parser.auth import (
+            BilibiliCredentials,
+            NavUserInfo,
+            QRCodePollResult,
+            QRCodeSession,
+        )
+
+        async def run():
+            plugin = make_plugin(bilibili_sessdata="manual_fallback_sess")
+            self.assertEqual(plugin._client._sessdata, "manual_fallback_sess")
+
+            async def fake_generate():
+                return QRCodeSession(
+                    url="https://passport.bilibili.com/scan?k=demo",
+                    qrcode_key="demo_key",
+                )
+
+            poll_results = iter(
+                [
+                    QRCodePollResult(
+                        "success",
+                        "登录成功",
+                        BilibiliCredentials(
+                            sessdata="qr_sess",
+                            bili_jct="qr_jct",
+                            dedeuserid="42",
+                            refresh_token="qr_rt",
+                            updated_at=1700000000.0,
+                            source="qrcode",
+                        ),
+                    )
+                ]
+            )
+
+            async def fake_poll(key: str):
+                self.assertEqual(key, "demo_key")
+                return next(poll_results)
+
+            async def fake_nav(creds):
+                return NavUserInfo(
+                    is_login=True, uname="管理员账号", mid=42, vip_label="大会员"
+                )
+
+            async def fake_check_and_refresh(creds, *, force=False):
+                return True, BilibiliCredentials(
+                    sessdata="refreshed_sess",
+                    bili_jct="refreshed_jct",
+                    dedeuserid="42",
+                    refresh_token="refreshed_rt",
+                    updated_at=1700000100.0,
+                    source="refreshed",
+                )
+
+            plugin._auth_client.generate_qrcode = fake_generate
+            plugin._auth_client.poll_qrcode = fake_poll
+            plugin._auth_client.fetch_nav_user = fake_nav
+            plugin._auth_client.check_and_refresh = fake_check_and_refresh
+
+            # 1. 管理员触发扫码登录（用小 poll_interval 直接执行后台轮询）
+            login_event = _AdminFakeEvent("B站登录 扫码")
+            login_results = [r async for r in plugin.on_message(login_event)]
+            self.assertEqual(len(login_results), 1)
+            self.assertEqual(login_results[0][0]["type"], "image")
+            qr_file = Path(login_results[0][0]["data"]["file"])
+            self.assertTrue(qr_file.exists())
+
+            # 取消默认 3 秒睡眠的任务，直接以 0 秒间隔验证轮询逻辑。
+            plugin._qr_login_task.cancel()
+            try:
+                await plugin._qr_login_task
+            except asyncio.CancelledError:
+                pass
+            await plugin._poll_qr_login(
+                login_event.unified_msg_origin,
+                "demo_key",
+                qr_file,
+                poll_interval=0.0,
+                timeout_seconds=5.0,
+            )
+            self.assertFalse(qr_file.exists())
+            self.assertEqual(plugin._client._sessdata, "qr_sess")
+            self.assertIn("扫码登录成功", plugin.context.sent[-1][1][0].text)
+
+            # 2. 查询状态
+            status_event = _AdminFakeEvent("B站登录 状态")
+            status_results = [r async for r in plugin.on_message(status_event)]
+            self.assertIn("管理员账号", status_results[0])
+            self.assertIn("自动刷新：支持", status_results[0])
+
+            # 3. 手动触发刷新
+            refresh_event = _AdminFakeEvent("B站登录 刷新")
+            refresh_results = [r async for r in plugin.on_message(refresh_event)]
+            self.assertEqual(refresh_results, ["B 站 Cookie 已刷新并保存。"])
+            self.assertEqual(plugin._client._sessdata, "refreshed_sess")
+
+            # 4. 退出登录后回退到手动配置的 bilibili_sessdata
+            logout_event = _AdminFakeEvent("B站登录 退出")
+            logout_results = [r async for r in plugin.on_message(logout_event)]
+            self.assertIn("回退使用配置中的 bilibili_sessdata", logout_results[0])
+            self.assertEqual(plugin._client._sessdata, "manual_fallback_sess")
+
+            await plugin.terminate()
+
+        asyncio.run(run())
+
+
 if __name__ == "__main__":
     unittest.main()
