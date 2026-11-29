@@ -1,2 +1,0 @@
-# Optional dependencies for enable_voice_transcription
-faster-whisper>=1.1.0

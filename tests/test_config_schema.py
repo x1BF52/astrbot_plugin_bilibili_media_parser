@@ -50,23 +50,36 @@ class ConfigSchemaTests(unittest.TestCase):
                     f"{key} 的 schema 默认值与 main.py 不一致",
                 )
 
-    def test_schema_new_feature_keys_exist(self):
+    def test_schema_excludes_removed_live_and_download_keys(self):
+        schema = json.loads(
+            (PROJECT_ROOT / "_conf_schema.json").read_text(encoding="utf-8")
+        )
+        for removed in (
+            "enable_live_monitor",
+            "live_query_keyword",
+            "enable_video_download",
+            "enable_audio_download",
+            "yaohud_api_key",
+            "enable_voice_transcription",
+        ):
+            self.assertNotIn(removed, schema)
+
+    def test_schema_core_summary_and_auth_keys_exist(self):
         schema = json.loads(
             (PROJECT_ROOT / "_conf_schema.json").read_text(encoding="utf-8")
         )
         required = {
             "max_links_per_message": 3,
-            "enable_live_monitor": False,
-            "enable_live_end_notify": False,
-            "live_monitor_keyword": "开播提醒",
-            "live_monitor_interval_seconds": 60,
-            "live_cache_seconds": 60,
-            "live_query_keyword": "直播查询",
-            "enable_audio_download": False,
-            "audio_download_keyword": "音频下载",
+            "enable_qq_card_title_search": True,
+            "enable_ai_summary": True,
+            "enable_manual_summary": False,
+            "manual_summary_keyword": "视频总结",
+            "bilibili_auth_keyword": "B站登录",
+            "enable_cookie_auto_refresh": True,
+            "cookie_refresh_interval_hours": 12,
         }
         for key, default in required.items():
-            self.assertIn(key, schema, f"缺少新功能配置项 {key}")
+            self.assertIn(key, schema, f"缺少配置项 {key}")
             self.assertEqual(schema[key].get("default"), default)
 
 

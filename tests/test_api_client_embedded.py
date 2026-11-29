@@ -3,9 +3,11 @@ import unittest
 
 from bilibili_parser.api_client import (
     BilibiliApiClient,
+    NonVideoBilibiliError,
     _embedded_reference,
     _extract_initial_state,
     _extract_meta_urls,
+    _subtitle_lang_priority,
 )
 from bilibili_parser.extractor import VideoReference
 
@@ -48,8 +50,6 @@ class EmbeddedReferenceTests(unittest.TestCase):
         self.assertIsNone(_extract_initial_state("<html>no state here</html>"))
 
     def test_embedded_reference_prefers_og_meta_over_related_video_bv(self):
-        # The first BV in the page belongs to a related video; the og:video
-        # meta names the real target. Structured extraction must win.
         body = (
             '<meta property="og:video" content="https://www.bilibili.com/video/BV1xx411c7mD">'
             '<script>window.__INITIAL_STATE__={"videoData":{"bvid":"BV1yy0000000"}};</script>'
@@ -71,16 +71,13 @@ class EmbeddedReferenceTests(unittest.TestCase):
     def test_embedded_reference_returns_none_when_unrelated(self):
         self.assertIsNone(_embedded_reference("<html>no video here</html>"))
 
-    def test_embedded_reference_accepts_live_og_url(self):
-        # A live landing page announces itself via og:url; the old filter
-        # only accepted bvid/aid and fell through to a whole-page BV scan.
+    def test_embedded_reference_raises_non_video_for_live_og_url(self):
         body = (
             '<meta property="og:url" content="https://live.bilibili.com/12345">'
             '<a href="https://www.bilibili.com/video/BV1zz0000000">相关推荐</a>'
         )
-        reference = _embedded_reference(body)
-        self.assertIsNotNone(reference)
-        self.assertEqual((reference.kind, reference.value), ("live", "12345"))
+        with self.assertRaises(NonVideoBilibiliError):
+            _embedded_reference(body)
 
 
 class _FakeResponse:
@@ -96,8 +93,6 @@ class _FakeResponse:
 
 
 class _FakeRedirectSession:
-    """Responds to every GET with a 302 to the configured location."""
-
     closed = False
 
     def __init__(self, location):
@@ -116,29 +111,28 @@ class ResolveReferenceRedirectTests(unittest.TestCase):
         reference = VideoReference("url", "https://b23.tv/AbCd12")
         return asyncio.run(client.resolve_reference(reference))
 
-    def test_short_link_to_live_room_resolves_to_live_kind(self):
-        resolved = self._resolve("https://live.bilibili.com/12345?share_medium=qq")
-        self.assertEqual((resolved.kind, resolved.value), ("live", "12345"))
+    def test_short_link_to_video_resolves_to_bvid(self):
+        resolved = self._resolve("https://www.bilibili.com/video/BV1xx411c7mD?p=2")
+        self.assertEqual((resolved.kind, resolved.value), ("bvid", "BV1xx411c7mD"))
 
-    def test_short_link_to_dynamic_resolves_to_dynamic_kind(self):
-        resolved = self._resolve(
-            "https://www.bilibili.com/opus/967717348014293017?x=1"
-        )
-        self.assertEqual(
-            (resolved.kind, resolved.value), ("dynamic", "967717348014293017")
-        )
+    def test_short_link_to_non_video_raises_non_video_error(self):
+        for location in (
+            "https://live.bilibili.com/12345?share_medium=qq",
+            "https://www.bilibili.com/opus/967717348014293017?x=1",
+            "https://www.bilibili.com/read/cv300010",
+            "https://www.bilibili.com/audio/au10004684671",
+            "https://www.bilibili.com/bangumi/play/ep836366",
+        ):
+            with self.subTest(location=location):
+                with self.assertRaises(NonVideoBilibiliError):
+                    self._resolve(location)
 
-    def test_short_link_to_article_resolves_to_article_kind(self):
-        resolved = self._resolve("https://www.bilibili.com/read/cv300010")
-        self.assertEqual((resolved.kind, resolved.value), ("article", "300010"))
 
-    def test_short_link_to_audio_resolves_to_auid_kind(self):
-        resolved = self._resolve(
-            "https://www.bilibili.com/audio/au10004684671"
-        )
-        self.assertEqual(
-            (resolved.kind, resolved.value), ("auid", "10004684671")
-        )
+class SubtitleLanguagePriorityTests(unittest.TestCase):
+    def test_human_zh_beats_ai_zh_beats_other_languages(self):
+        langs = ["en", "ai-zh", "zh-CN"]
+        ordered = sorted(langs, key=_subtitle_lang_priority)
+        self.assertEqual(ordered, ["zh-CN", "ai-zh", "en"])
 
 
 if __name__ == "__main__":

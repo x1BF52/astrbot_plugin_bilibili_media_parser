@@ -9,46 +9,28 @@ import logging
 import random
 import re
 import time
-from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from io import BytesIO
-from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin, urlparse, urlsplit, urlunsplit
 
 import aiohttp
 from PIL import Image, ImageOps
 
-from .extractor import VideoReference, extract_video_reference
+from .extractor import (
+    VideoReference,
+    extract_video_reference,
+    is_non_video_bilibili_url,
+)
 from .models import (
-    ArticleInfo,
-    AudioInfo,
-    BangumiInfo,
-    CollectionInfo,
     CommentReply,
-    DynamicInfo,
-    FavListInfo,
     FeaturedComment,
-    LiveInfo,
-    UserInfo,
     VideoInfo,
-    article_from_api_data,
-    audio_from_api_data,
-    bangumi_from_api_data,
-    collection_from_api_data,
-    dynamic_from_page_state,
-    favlist_from_api_data,
-    live_from_api_data,
-    user_from_card_data,
     video_from_view_data,
 )
 from .wbi import mixin_key_from_urls, sign_wbi_params
-from .yaohud import YAO_HUD_ENDPOINT, find_direct_media_url, is_allowed_media_url
-
 
 API_BASE = "https://api.bilibili.com"
-AUDIO_API_BASE = "https://www.bilibili.com"
-LIVE_API_BASE = "https://api.live.bilibili.com"
 _SHORT_HOSTS = {"b23.tv", "bili2233.cn", "www.bili2233.cn"}
 _PAGE_HOSTS = {"bilibili.com", "www.bilibili.com", "m.bilibili.com"}
 _IMAGE_HOST_SUFFIXES = (".hdslb.com", ".bilibili.com")
@@ -56,14 +38,15 @@ _SUBTITLE_HOST_SUFFIXES = (".hdslb.com", ".bilibili.com")
 
 logger = logging.getLogger(__name__)
 
-# 引用类型全集：短链重定向后可能落在任何一种内容上，都必须接受。
-_TYPED_KINDS = frozenset(
-    {"bvid", "aid", "auid", "article", "live", "dynamic", "ep", "ss", "user", "favlist", "season"}
-)
+_VIDEO_KINDS = frozenset({"bvid", "aid"})
 
 
 class BilibiliApiError(RuntimeError):
     pass
+
+
+class NonVideoBilibiliError(BilibiliApiError):
+    """Raised when a resolved Bilibili link points to non-video content."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,24 +60,6 @@ class ResolvedVideo:
             return self.value
         if self.kind == "aid":
             return f"av{self.value}"
-        if self.kind == "auid":
-            return f"au{self.value}"
-        if self.kind == "article":
-            return f"cv{self.value}"
-        if self.kind == "live":
-            return f"live{self.value}"
-        if self.kind == "dynamic":
-            return f"opus{self.value}"
-        if self.kind == "ep":
-            return f"ep{self.value}"
-        if self.kind == "ss":
-            return f"ss{self.value}"
-        if self.kind == "user":
-            return f"uid{self.value}"
-        if self.kind == "favlist":
-            return f"fav{self.value}"
-        if self.kind == "season":
-            return f"season{self.value}"
         return self.value
 
 
@@ -111,14 +76,11 @@ def _extract_meta_urls(body: str, names: tuple[str, ...]) -> list[str]:
     urls: list[str] = []
     for tag in _META_TAG_RE.finditer(body):
         attrs = _META_ATTR_RE.findall(tag.group(0))
-        # attrs is a list of (attr_name, attr_value) tuples.
-        # Pair each wanted name with an adjacent content value.
         for idx, (attr_name, attr_value) in enumerate(attrs):
             if attr_name.lower() == "content":
                 continue
             if attr_value.lower() not in wanted:
                 continue
-            # Look for the nearest content attribute: prefer next, then previous.
             if idx + 1 < len(attrs) and attrs[idx + 1][0].lower() == "content":
                 urls.append(attrs[idx + 1][1])
             elif idx > 0 and attrs[idx - 1][0].lower() == "content":
@@ -163,33 +125,17 @@ def _extract_initial_state(body: str) -> dict[str, Any] | None:
     return None
 
 
-def audio_play_urls_from_payload(payload: Any) -> list[str]:
-    """Pull ordered CDN URLs out of the music-service /web/url response."""
-    if not isinstance(payload, dict):
-        return []
-    data = payload.get("data")
-    if not isinstance(data, dict):
-        return []
-    cdns = data.get("cdns")
-    if not isinstance(cdns, list):
-        return []
-    return [
-        str(url).strip()
-        for url in cdns
-        if str(url or "").strip()
-    ]
-
-
 def _embedded_reference(body: str) -> VideoReference | None:
-    """Prefer structured page metadata over scanning the whole HTML.
-
-    A plain first-BV match on a b23.tv landing page can hit a related
-    video in the recommendation feed instead of the shared video.
-    """
+    """Prefer structured page metadata over scanning the whole HTML."""
     for meta_url in _extract_meta_urls(body, ("og:video", "og:url")):
         direct = extract_video_reference(meta_url)
-        if direct and direct.kind in _TYPED_KINDS:
+        if direct and direct.kind in _VIDEO_KINDS:
             return direct
+        normalized_meta = (
+            f"https:{meta_url}" if meta_url.startswith("//") else meta_url
+        )
+        if is_non_video_bilibili_url(normalized_meta):
+            raise NonVideoBilibiliError("该 B 站链接不是视频内容")
     initial_state = _extract_initial_state(body)
     if isinstance(initial_state, dict):
         video_data = initial_state.get("videoData")
@@ -268,6 +214,16 @@ def _pick_best_video_search_match(
             best_score = score
             best_bvid = bvid
     return best_bvid
+
+
+def _subtitle_lang_priority(lan: str) -> int:
+    """Prefer human Chinese subtitles, then Bilibili AI Chinese, then others."""
+    normalized = str(lan or "").strip().lower()
+    if normalized.startswith("zh"):
+        return 0
+    if normalized in {"ai-zh", "zh-ai"} or normalized.startswith("ai-zh"):
+        return 1
+    return 2
 
 
 class BilibiliApiClient:
@@ -385,8 +341,6 @@ class BilibiliApiClient:
                     "Referer": "https://www.bilibili.com/",
                     "Accept": "application/json,text/plain,*/*",
                 },
-                # AstrBot deployments often provide a proxy for outbound media.
-                # Image URLs remain host-restricted before they are requested.
                 trust_env=True,
             )
         return self._session
@@ -396,7 +350,7 @@ class BilibiliApiClient:
             await self._session.close()
 
     async def resolve_reference(self, reference: VideoReference) -> ResolvedVideo:
-        if reference.kind in _TYPED_KINDS:
+        if reference.kind in _VIDEO_KINDS:
             return ResolvedVideo(reference.kind, reference.value)
         if reference.kind == "title_search":
             return await self.search_video_by_title(reference.value)
@@ -405,8 +359,10 @@ class BilibiliApiClient:
         for _ in range(6):
             self._validate_bilibili_url(current)
             direct = extract_video_reference(current)
-            if direct and direct.kind in _TYPED_KINDS:
+            if direct and direct.kind in _VIDEO_KINDS:
                 return ResolvedVideo(direct.kind, direct.value)
+            if is_non_video_bilibili_url(current):
+                raise NonVideoBilibiliError("该 B 站链接不是视频内容")
 
             session = await self._get_session()
             try:
@@ -432,11 +388,11 @@ class BilibiliApiClient:
             embedded = _embedded_reference(body)
             if embedded is None:
                 embedded = extract_video_reference(body)
-            if embedded and embedded.kind in _TYPED_KINDS:
+            if embedded and embedded.kind in _VIDEO_KINDS:
                 return ResolvedVideo(embedded.kind, embedded.value)
             break
 
-        raise BilibiliApiError("没有从链接中找到有效的 B 站内容编号")
+        raise BilibiliApiError("没有从链接中找到有效的 B 站视频编号")
 
     async def search_video_by_title(self, title: str) -> ResolvedVideo:
         """Resolve a URL-less QQ mini-program Bilibili card by searching its title."""
@@ -478,274 +434,6 @@ class BilibiliApiClient:
             return video_from_view_data(payload)
         except ValueError as exc:
             raise BilibiliApiError(str(exc)) from exc
-
-    async def fetch_audio_info(self, resolved: ResolvedVideo) -> AudioInfo:
-        """Fetch Bilibili audio (AU) metadata via the music-service API."""
-        if resolved.kind != "auid":
-            raise BilibiliApiError(f"内部错误：fetch_audio_info 期望 auid 类型，实际为 {resolved.kind}")
-        try:
-            au_id = int(resolved.value)
-        except (ValueError, TypeError) as exc:
-            raise BilibiliApiError(f"音频 AU 号格式无效：{resolved.value}") from exc
-        payload = await self._get_api_json(
-            "/audio/music-service-c/web/song/info",
-            {"sid": au_id},
-            base=AUDIO_API_BASE,
-        )
-        try:
-            info = audio_from_api_data(payload)
-        except ValueError as exc:
-            raise BilibiliApiError(str(exc)) from exc
-        # 音频接口不返回上传者头像，与直播一样按 mid 补一次用户名片。
-        if not info.owner_face_url and info.owner_mid:
-            card_data = await self._fetch_user_card(info.owner_mid)
-            face = str(card_data.get("face") or "").strip()
-            if face:
-                info = replace(info, owner_face_url=face)
-        return info
-
-    async def fetch_article_info(self, resolved: ResolvedVideo) -> ArticleInfo:
-        """Fetch Bilibili article (CV) metadata via the article API."""
-        if resolved.kind != "article":
-            raise BilibiliApiError(
-                f"内部错误：fetch_article_info 期望 article 类型，实际为 {resolved.kind}"
-            )
-        try:
-            article_id = int(resolved.value)
-        except (ValueError, TypeError) as exc:
-            raise BilibiliApiError(
-                f"专栏 CV 号格式无效：{resolved.value}"
-            ) from exc
-        payload = await self._get_api_json(
-            "/x/article/view",
-            {"id": article_id},
-        )
-        try:
-            return article_from_api_data(payload)
-        except ValueError as exc:
-            raise BilibiliApiError(str(exc)) from exc
-
-    async def fetch_live_info(self, resolved: ResolvedVideo) -> LiveInfo:
-        """Fetch Bilibili live room metadata via the live API."""
-        if resolved.kind != "live":
-            raise BilibiliApiError(
-                f"内部错误：fetch_live_info 期望 live 类型，实际为 {resolved.kind}"
-            )
-        try:
-            room_id = int(resolved.value)
-        except (ValueError, TypeError) as exc:
-            raise BilibiliApiError(f"直播房间号格式无效：{resolved.value}") from exc
-        data = await self._get_json_url(
-            LIVE_API_BASE + "/room/v1/Room/get_info",
-            params={"room_id": room_id},
-        )
-        if not isinstance(data, dict):
-            raise BilibiliApiError("B 站接口返回了无效数据")
-        code = data.get("code")
-        if code != 0:
-            message = str(data.get("message") or data.get("msg") or "未知错误")
-            raise BilibiliApiError(f"B 站接口错误 {code}：{message}")
-        payload = data.get("data")
-        if not isinstance(payload, dict):
-            raise BilibiliApiError("B 站接口缺少 data 字段")
-        try:
-            info = live_from_api_data(payload)
-        except ValueError as exc:
-            raise BilibiliApiError(str(exc)) from exc
-        # The room-info API does not include the anchor name or avatar. When
-        # they are missing, resolve both once from the user card by mid.
-        if (not info.owner_name or not info.owner_face_url) and info.owner_mid:
-            card_data = await self._fetch_user_card(info.owner_mid)
-            name = str(card_data.get("name") or "").strip()
-            face = str(card_data.get("face") or "").strip()
-            if name or face:
-                info = replace(
-                    info,
-                    owner_name=name or info.owner_name,
-                    owner_face_url=face or info.owner_face_url,
-                )
-        return info
-
-    async def fetch_dynamic_info(self, resolved: ResolvedVideo) -> DynamicInfo:
-        """Fetch Bilibili dynamic (opus) metadata from the server-rendered page."""
-        if resolved.kind != "dynamic":
-            raise BilibiliApiError(
-                f"内部错误：fetch_dynamic_info 期望 dynamic 类型，实际为 {resolved.kind}"
-            )
-        dyn_id = resolved.value
-        if not dyn_id:
-            raise BilibiliApiError("动态 ID 为空")
-        body = await self._get_page_text(
-            f"https://www.bilibili.com/opus/{dyn_id}"
-        )
-        state = _extract_initial_state(body)
-        if state is None:
-            raise BilibiliApiError("动态页面缺少数据")
-        try:
-            return dynamic_from_page_state(state)
-        except ValueError as exc:
-            raise BilibiliApiError(str(exc)) from exc
-
-    async def fetch_bangumi_info(self, resolved: ResolvedVideo) -> BangumiInfo:
-        """Fetch bangumi/season metadata via the pgc season API."""
-        if resolved.kind not in {"ep", "ss"}:
-            raise BilibiliApiError(
-                f"内部错误：fetch_bangumi_info 期望 ep/ss 类型，实际为 {resolved.kind}"
-            )
-        try:
-            numeric_id = int(resolved.value)
-        except (ValueError, TypeError) as exc:
-            raise BilibiliApiError(f"番剧编号格式无效：{resolved.value}") from exc
-
-        params = (
-            {"ep_id": numeric_id}
-            if resolved.kind == "ep"
-            else {"season_id": numeric_id}
-        )
-        # pgc 接口的成功载荷放在 result 字段而不是 data 字段。
-        payload = await self._get_pgc_json("/pgc/view/web/season", params)
-        try:
-            return bangumi_from_api_data(
-                payload, ep_id=numeric_id if resolved.kind == "ep" else 0
-            )
-        except ValueError as exc:
-            raise BilibiliApiError(str(exc)) from exc
-
-    async def fetch_user_info(self, resolved: ResolvedVideo) -> UserInfo:
-        """Fetch a UP 主 profile (space page) summary."""
-        if resolved.kind != "user":
-            raise BilibiliApiError(
-                f"内部错误：fetch_user_info 期望 user 类型，实际为 {resolved.kind}"
-            )
-        try:
-            mid = int(resolved.value)
-        except (ValueError, TypeError) as exc:
-            raise BilibiliApiError(f"用户 UID 格式无效：{resolved.value}") from exc
-        # card 接口的用户资料放在 data 顶层与 data.card 两处，整体传给模型。
-        payload = await self._get_api_json("/x/web-interface/card", {"mid": mid})
-        try:
-            return user_from_card_data(payload, mid=mid)
-        except ValueError as exc:
-            raise BilibiliApiError(str(exc)) from exc
-
-    async def fetch_favlist_info(self, resolved: ResolvedVideo) -> FavListInfo:
-        """Fetch a favourite folder (收藏夹) summary and its first page items."""
-        if resolved.kind != "favlist":
-            raise BilibiliApiError(
-                f"内部错误：fetch_favlist_info 期望 favlist 类型，实际为 {resolved.kind}"
-            )
-        try:
-            media_id = int(resolved.value.split(":")[-1])
-        except (ValueError, TypeError) as exc:
-            raise BilibiliApiError(f"收藏夹编号格式无效：{resolved.value}") from exc
-        payload = await self._get_api_json(
-            "/x/v3/fav/resource/list",
-            {"media_id": media_id, "pn": 1, "ps": 20, "platform": "web"},
-        )
-        try:
-            return favlist_from_api_data(payload, media_id=media_id)
-        except ValueError as exc:
-            raise BilibiliApiError(str(exc)) from exc
-
-    async def fetch_collection_info(self, resolved: ResolvedVideo) -> CollectionInfo:
-        """Fetch a UP 主合集 (ugc season) summary and its first page of parts."""
-        if resolved.kind != "season":
-            raise BilibiliApiError(
-                f"内部错误：fetch_collection_info 期望 season 类型，实际为 {resolved.kind}"
-            )
-        try:
-            uid_text, season_text = resolved.value.split(":", 1)
-            mid = int(uid_text)
-            season_id = int(season_text)
-        except (ValueError, TypeError, AttributeError) as exc:
-            raise BilibiliApiError(f"合集编号格式无效：{resolved.value}") from exc
-        payload = await self._get_api_json(
-            "/x/polymer/web-space/seasons_archives_list",
-            {
-                "mid": mid,
-                "season_id": season_id,
-                "page_num": 1,
-                "page_size": 30,
-                "sort_reverse": "false",
-            },
-        )
-        try:
-            info = collection_from_api_data(payload, season_id=season_id)
-        except ValueError as exc:
-            raise BilibiliApiError(str(exc)) from exc
-        # 合集元数据不带 UP 主昵称，按 mid 补取一次用户名片。
-        if not info.owner_name and info.owner_mid:
-            card_data = await self._fetch_user_card(info.owner_mid)
-            name = str(card_data.get("name") or "").strip()
-            if name:
-                info = replace(info, owner_name=name)
-        return info
-
-    async def fetch_audio_play_url(self, au_id: int, *, quality: int = 1) -> str:
-        """Resolve one trusted audio stream URL for an AU id (no login required)."""
-        payload = await self._get_json_url(
-            AUDIO_API_BASE + "/audio/music-service-c/web/url",
-            params={"sid": au_id, "cdnNum": 3, "quality": quality},
-        )
-        code = payload.get("code")
-        if code != 0:
-            message = str(payload.get("msg") or payload.get("message") or "未知错误")
-            raise BilibiliApiError(f"B 站音频接口错误 {code}：{message}")
-        for candidate in audio_play_urls_from_payload(payload):
-            if is_allowed_media_url(candidate):
-                return candidate
-        raise BilibiliApiError("B 站接口没有返回可用的音频直链")
-
-    async def fetch_live_status(self, room_id: int) -> tuple[int, str]:
-        """Return (live_status, title) for one room; used by the live monitor."""
-        data = await self._get_json_url(
-            LIVE_API_BASE + "/room/v1/Room/get_info",
-            params={"room_id": room_id},
-        )
-        code = data.get("code")
-        if code != 0:
-            message = str(data.get("message") or data.get("msg") or "未知错误")
-            raise BilibiliApiError(f"B 站接口错误 {code}：{message}")
-        payload = data.get("data") if isinstance(data.get("data"), dict) else {}
-        live_status = self._as_int(payload.get("live_status"))
-        title = str(payload.get("title") or "").strip()
-        return live_status, title
-
-    async def _get_pgc_json(
-        self,
-        path: str,
-        params: dict[str, Any],
-    ) -> dict[str, Any]:
-        data = await self._get_json_url(
-            API_BASE + path, params=params, include_bilibili_cookie=True
-        )
-        code = data.get("code")
-        if code != 0:
-            message = str(data.get("message") or "未知错误")
-            raise BilibiliApiError(f"B 站接口错误 {code}：{message}")
-        payload = data.get("result")
-        if not isinstance(payload, dict):
-            raise BilibiliApiError("B 站接口缺少 result 字段")
-        return payload
-
-    async def _get_page_text(self, url: str) -> str:
-        """Fetch a Bilibili page body as text (for server-rendered data)."""
-        session = await self._get_session()
-        headers: dict[str, str] | None = None
-        cookie_header = self._cookie_header()
-        if cookie_header:
-            headers = {"Cookie": cookie_header}
-        try:
-            async with session.get(url, headers=headers) as response:
-                if response.status >= 400:
-                    raise BilibiliApiError(
-                        f"页面请求失败（HTTP {response.status}）"
-                    )
-                return await response.text(encoding="utf-8", errors="ignore")
-        except asyncio.TimeoutError as exc:
-            raise BilibiliApiError("请求 B 站页面超时") from exc
-        except aiohttp.ClientError as exc:
-            raise BilibiliApiError(f"请求 B 站页面失败：{exc}") from exc
 
     async def fetch_public_subtitle(
         self,
@@ -808,9 +496,7 @@ class BilibiliApiClient:
 
         entries = sorted(
             (entry for entry in entries if isinstance(entry, dict)),
-            key=lambda entry: 0
-            if str(entry.get("lan", "")).lower().startswith("zh")
-            else 1,
+            key=lambda entry: _subtitle_lang_priority(str(entry.get("lan", ""))),
         )
         for entry in entries:
             subtitle_url = str(entry.get("subtitle_url") or "").strip()
@@ -818,6 +504,8 @@ class BilibiliApiClient:
                 continue
             if subtitle_url.startswith("//"):
                 subtitle_url = "https:" + subtitle_url
+            elif subtitle_url.lower().startswith("http://"):
+                subtitle_url = "https://" + subtitle_url[7:]
             if not self._host_has_suffix(subtitle_url, _SUBTITLE_HOST_SUFFIXES):
                 continue
             try:
@@ -917,9 +605,6 @@ class BilibiliApiClient:
                     candidate_url,
                     headers={
                         "Accept": (
-                            # Do not advertise AVIF here: Pillow builds used by
-                            # AstrBot commonly cannot decode it. The CDN then
-                            # returns a JPEG/PNG/WebP that we can verify first.
                             "image/jpeg,image/png,image/webp,image/apng,"
                             "image/*;q=0.8,*/*;q=0.5"
                         )
@@ -933,9 +618,6 @@ class BilibiliApiClient:
                     if content_length > max_bytes:
                         failures.append("图片文件过大")
                         continue
-                    # StreamReader.read(n) may return only the currently buffered
-                    # chunk. Accumulate until EOF, otherwise valid JPEGs are often
-                    # handed to Pillow as truncated files.
                     body = bytearray()
                     while len(body) <= max_bytes:
                         chunk = await response.content.read(
@@ -969,148 +651,6 @@ class BilibiliApiClient:
         )
         return ""
 
-    async def fetch_yaohud_direct_url(self, video_url: str, api_key: str) -> str:
-        """Optionally resolve one temporary media URL through Yaohud doc/57."""
-        api_key = api_key.strip()
-        if not api_key:
-            return ""
-        response = await self._get_json_url(
-            YAO_HUD_ENDPOINT,
-            params={"key": api_key, "url": video_url},
-        )
-        # The service has used both code-based and status-based response formats.
-        # A usable trusted media URL is the strongest success signal.
-        direct_url = find_direct_media_url(response)
-        if direct_url:
-            return direct_url
-
-        code = response.get("code")
-        message = str(
-            response.get("msg")
-            or response.get("message")
-            or response.get("error")
-            or response.get("detail")
-            or ""
-        ).strip()
-        if code not in (None, 0, 200, "0", "200"):
-            raise BilibiliApiError(
-                f"妖狐接口错误 {code}：{message or '请检查 API Key 是否开通 B 站直链服务'}"
-            )
-        if code is None and message:
-            raise BilibiliApiError(f"妖狐接口未返回视频直链：{message}")
-        fields = "、".join(sorted(str(key) for key in response)[:8]) or "无"
-        raise BilibiliApiError(
-            f"妖狐接口未返回视频直链（响应字段：{fields}）"
-        )
-
-    async def download_media(
-        self,
-        url: str,
-        destination: Path,
-        *,
-        max_bytes: int,
-        timeout_seconds: int,
-        cancel_event: asyncio.Event | None = None,
-        on_progress: Callable[[int, int], None] | None = None,
-    ) -> str:
-        """Stream one trusted temporary media URL to a local file.
-
-        Returns the response Content-Type so callers can pick a file
-        extension. Video and audio downloads share this implementation.
-        ``on_progress`` receives (received_bytes, total_bytes) where
-        total_bytes is 0 when the server does not report Content-Length.
-        """
-        if max_bytes <= 0 or not is_allowed_media_url(url):
-            raise BilibiliApiError("媒体直链无效或不受信任")
-
-        timeout = aiohttp.ClientTimeout(
-            total=max(float(timeout_seconds), 10.0),
-            connect=min(max(float(timeout_seconds), 10.0), 15.0),
-            sock_read=max(float(timeout_seconds), 10.0),
-        )
-        session = await self._get_session()
-        current_url = url
-        for _ in range(4):
-            if cancel_event and cancel_event.is_set():
-                raise BilibiliApiError("媒体下载已取消")
-            try:
-                response = await session.get(
-                    current_url,
-                    allow_redirects=False,
-                    timeout=timeout,
-                    headers={
-                        "Accept": "video/mp4,audio/mp4,audio/mpeg,*/*;q=0.5"
-                    },
-                )
-            except asyncio.TimeoutError as exc:
-                raise BilibiliApiError("媒体下载超时") from exc
-            except aiohttp.ClientError as exc:
-                raise BilibiliApiError(f"媒体下载请求失败：{exc}") from exc
-
-            async with response:
-                if response.status in {301, 302, 303, 307, 308}:
-                    location = response.headers.get("Location")
-                    if not location:
-                        raise BilibiliApiError("媒体下载跳转地址缺失")
-                    current_url = urljoin(current_url, location)
-                    if not is_allowed_media_url(current_url):
-                        raise BilibiliApiError("媒体下载跳转到了不受信任的地址")
-                    continue
-                if response.status >= 400:
-                    raise BilibiliApiError(f"媒体下载失败（HTTP {response.status}）")
-                declared_size = int(response.headers.get("Content-Length") or 0)
-                if declared_size > max_bytes:
-                    raise BilibiliApiError("媒体文件超过后台设定的大小上限")
-                content_type = response.headers.get("Content-Type", "").lower()
-                if content_type and not (
-                    content_type.startswith("video/")
-                    or content_type.startswith("audio/")
-                    or content_type.startswith("application/octet-stream")
-                ):
-                    raise BilibiliApiError("媒体直链没有返回媒体文件")
-
-                received = 0
-                with destination.open("wb") as output:
-                    while True:
-                        if cancel_event and cancel_event.is_set():
-                            raise BilibiliApiError("媒体下载已取消")
-                        chunk = await response.content.read(256 * 1024)
-                        if not chunk:
-                            break
-                        received += len(chunk)
-                        if received > max_bytes:
-                            raise BilibiliApiError("媒体文件超过后台设定的大小上限")
-                        output.write(chunk)
-                        if on_progress is not None:
-                            try:
-                                on_progress(received, declared_size)
-                            except Exception:
-                                logger.debug("媒体下载进度回调失败", exc_info=True)
-                if received <= 0:
-                    raise BilibiliApiError("媒体文件为空")
-                return content_type or ""
-        raise BilibiliApiError("媒体下载跳转次数过多")
-
-    async def download_direct_video(
-        self,
-        url: str,
-        destination: Path,
-        *,
-        max_bytes: int,
-        timeout_seconds: int,
-        cancel_event: asyncio.Event | None = None,
-        on_progress: Callable[[int, int], None] | None = None,
-    ) -> None:
-        """Backward-compatible wrapper around download_media for video URLs."""
-        await self.download_media(
-            url,
-            destination,
-            max_bytes=max_bytes,
-            timeout_seconds=timeout_seconds,
-            cancel_event=cancel_event,
-            on_progress=on_progress,
-        )
-
     async def _get_api_json(
         self,
         path: str,
@@ -1131,15 +671,6 @@ class BilibiliApiClient:
         if not isinstance(payload, dict):
             raise BilibiliApiError("B 站接口缺少 data 字段")
         return payload
-
-    async def _fetch_user_card(self, mid: int) -> dict[str, Any]:
-        """Return the user-card sub-object, or {} when the lookup fails."""
-        try:
-            payload = await self._get_api_json("/x/web-interface/card", {"mid": mid})
-        except BilibiliApiError:
-            return {}
-        card = payload.get("card")
-        return card if isinstance(card, dict) else {}
 
     async def _get_json_url(
         self,

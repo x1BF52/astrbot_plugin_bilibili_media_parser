@@ -24,7 +24,7 @@
   "max_links_per_message": {
     "type": "int",
     "description": "【基础】单条消息最多解析几个链接",
-    "hint": "推荐 3，可填 1-5。一条消息里同时出现多个 B 站链接时，按出现顺序解析前几个。",
+    "hint": "推荐 3，可填 1-5。一条消息里同时出现多个 B 站视频链接时，按出现顺序解析前几个。",
     "default": 3
   },
   "enable_qq_card_title_search": {
@@ -33,11 +33,27 @@
     "hint": "推荐开启。QQ 官方机器人（qq_official）收到的 B 站小程序卡片不含 b23.tv 链接，开启后会自动根据卡片标题到 B 站精确检索对应视频并解析。",
     "default": true
   },
+  "render_mode": {
+    "type": "string",
+    "description": "【基础】输出样式",
+    "hint": "推荐 image_card 发送长图；服务器无法渲染长图时可改成 text。",
+    "options": [
+      "image_card",
+      "text"
+    ],
+    "default": "image_card"
+  },
+  "show_error_message": {
+    "type": "bool",
+    "description": "【基础】解析失败时发送提示",
+    "hint": "推荐开启。关闭后失败时不发错误提示，只记录日志。",
+    "default": true
+  },
   "enable_ai_summary": {
     "type": "bool",
-    "description": "【AI 总结】启用 AI 总结",
-    "hint": "关闭不会调用模型。开启后视频总结优先使用 B 站字幕，专栏/动态会用正文生成概要；需要在 AstrBot 中先配置可用模型商。",
-    "default": false
+    "description": "【AI 总结】启用 AI 视频总结",
+    "hint": "开启后会自动抓取 B 站视频字幕（含登录后的 AI 字幕）并调用模型生成概要；需要在 AstrBot 中先配置可用模型商。",
+    "default": true
   },
   "summary_provider_id": {
     "type": "string",
@@ -70,48 +86,40 @@
     "hint": "推荐关闭。开启后没有字幕的视频也会生成概要，但它只根据标题/简介，不代表真实视频内容。",
     "default": false
   },
-  "enable_voice_transcription": {
+  "ai_timeout_seconds": {
+    "type": "int",
+    "description": "【AI 总结/高级】模型请求超时（秒）",
+    "hint": "推荐 60。模型响应较慢时调大；超时不会影响基础视频卡片发送。",
+    "default": 60
+  },
+  "enable_manual_summary": {
     "type": "bool",
-    "description": "【AI 总结】使用语音转文字",
-    "hint": "推荐先关闭。开启后会下载临时视频，用 faster-whisper 转写后再总结；需先手动安装 ffmpeg 和 faster-whisper，并填写妖狐 API Key，速度较慢。",
+    "description": "【AI 总结】开启手动总结命令",
+    "hint": "默认关闭。开启后可发送“视频总结 BV号或链接”按需总结单个视频，不受自动总结总开关限制。",
     "default": false
   },
-  "voice_transcription_model": {
+  "manual_summary_keyword": {
     "type": "string",
-    "description": "【AI 总结/高级】语音模型",
-    "hint": "新手保持 small。medium 更准但更慢、更占内存；首次使用会下载模型并长期缓存。",
-    "default": "small"
+    "description": "【AI 总结】手动总结命令",
+    "hint": "新手保持“视频总结”。命令示例：视频总结 BV1xx411c7RD、视频总结 https://b23.tv/xxxx；留空关闭该命令。",
+    "default": "视频总结"
   },
-  "voice_transcription_device": {
-    "type": "string",
-    "description": "【AI 总结/高级】语音模型运行设备",
-    "hint": "没有 NVIDIA CUDA 环境就保持 cpu；只有确认显卡和 CUDA 可用时才选 cuda。",
-    "options": ["cpu", "cuda"],
-    "default": "cpu"
-  },
-  "voice_transcription_compute_type": {
-    "type": "string",
-    "description": "【AI 总结/高级】语音模型精度",
-    "hint": "CPU 推荐 int8；CUDA 推荐 float16。选错可能导致模型无法加载。",
-    "options": ["int8", "float16", "float32"],
-    "default": "int8"
-  },
-  "voice_transcription_max_mb": {
+  "summary_cache_seconds": {
     "type": "int",
-    "description": "【AI 总结/高级】转写临时视频上限（MB）",
-    "hint": "推荐 200。只限制转写过程中的临时文件，转写完成后自动删除。",
-    "default": 200
+    "description": "【AI 总结】概要缓存时间（秒）",
+    "hint": "推荐 86400（1 天）。同一视频在有效期内再次解析会复用已生成的概要，不再抓字幕或调用模型；填 0 关闭。",
+    "default": 86400
   },
-  "voice_transcription_timeout_seconds": {
-    "type": "int",
-    "description": "【AI 总结/高级】语音转写超时（秒）",
-    "hint": "推荐 600。视频较长或 CPU 较慢时可适当调大。",
-    "default": 600
+  "summary_prompt_extra": {
+    "type": "string",
+    "description": "【AI 总结】附加的提示词要求",
+    "hint": "留空即可。可填写额外口径，例如“用一句话概括”“以要点列表输出”“面向新手，避免术语”。会追加到内置总结提示词之后。",
+    "default": ""
   },
   "bilibili_sessdata": {
     "type": "string",
-    "description": "【AI 总结/高级】B 站 SESSDATA（可选）",
-    "hint": "新手留空。只有想读取登录后才显示的 B 站 AI 字幕时填写 Cookie 中 SESSDATA= 后面的值；更推荐使用管理员命令“B站登录 扫码”登录以支持 Cookie 自动刷新。改动后重载插件。",
+    "description": "【登录态/高级】B 站 SESSDATA（可选）",
+    "hint": "新手留空。只有想手动指定 Cookie 时填写 SESSDATA= 后面的值；更推荐使用管理员命令“B站登录 扫码”登录以支持 Cookie 自动刷新。",
     "obvious_hint": true,
     "default": ""
   },
@@ -132,42 +140,6 @@
     "description": "【登录态/高级】Cookie 刷新检查间隔（小时）",
     "hint": "推荐 12，可填 1-168。每隔指定小时检查一次是否需要刷新 Cookie。",
     "default": 12
-  },
-  "ai_timeout_seconds": {
-    "type": "int",
-    "description": "【AI 总结/高级】模型请求超时（秒）",
-    "hint": "推荐 60。模型响应较慢时调大；超时不会影响基础视频卡片发送。",
-    "default": 60
-  },
-  "enable_manual_summary": {
-    "type": "bool",
-    "description": "【AI 总结】开启手动总结命令",
-    "hint": "默认关闭。开启后可发送“视频总结 BV号或链接”只总结这一个视频，不必为群里所有链接都开启自动总结。",
-    "default": false
-  },
-  "manual_summary_keyword": {
-    "type": "string",
-    "description": "【AI 总结】手动总结命令",
-    "hint": "新手保持“视频总结”。命令示例：视频总结 BV1xx411c7RD、视频总结 https://b23.tv/xxxx；留空关闭该命令。",
-    "default": "视频总结"
-  },
-  "summary_cache_seconds": {
-    "type": "int",
-    "description": "【AI 总结】概要缓存时间（秒）",
-    "hint": "推荐 86400（1 天）。同一视频在有效期内再次解析会复用已生成的概要，不再抓字幕或调用模型；填 0 关闭。",
-    "default": 86400
-  },
-  "summary_material_max_chars": {
-    "type": "int",
-    "description": "【AI 总结】送入模型的正文长度上限",
-    "hint": "推荐 12000。专栏/动态正文与视频字幕共用这个上限，防止长文整篇塞进提示词、拉高花费或超出上下文；可填 500-50000。",
-    "default": 12000
-  },
-  "summary_prompt_extra": {
-    "type": "string",
-    "description": "【AI 总结】附加的提示词要求",
-    "hint": "留空即可。可填写额外口径，例如“用一句话概括”“以要点列表输出”“面向新手，避免术语”。会追加到内置总结提示词之后。",
-    "default": ""
   },
   "featured_comment_candidates": {
     "type": "int",
@@ -193,192 +165,6 @@
     "hint": "推荐 5。评论接口异常时会跳过评论，不影响视频解析。",
     "default": 5
   },
-  "live_query_keyword": {
-    "type": "string",
-    "description": "【直播】直播查询命令",
-    "hint": "新手保持“直播查询”。命令示例：直播查询 21452505 或 直播查询 https://live.bilibili.com/21452505；留空关闭该命令。",
-    "default": "直播查询"
-  },
-  "enable_live_monitor": {
-    "type": "bool",
-    "description": "【直播】开启开播提醒",
-    "hint": "默认关闭。开启后可使用“开播提醒 订阅 房间号”订阅直播间，主播开播时自动通知所在会话；订阅保存在本地，重启不丢失。",
-    "default": false
-  },
-  "enable_live_end_notify": {
-    "type": "bool",
-    "description": "【直播】开启下播提醒",
-    "hint": "默认关闭。开启后，已订阅的直播间在主播下播时也会通知所在会话；与“开启开播提醒”共用订阅列表和轮询任务。",
-    "default": false
-  },
-  "live_monitor_keyword": {
-    "type": "string",
-    "description": "【直播】开播提醒命令",
-    "hint": "新手保持“开播提醒”。命令示例：开播提醒 订阅 21452505、开播提醒 列表、开播提醒 取消 21452505、开播提醒 取消全部；留空关闭该命令。",
-    "default": "开播提醒"
-  },
-  "live_notify_at_all": {
-    "type": "bool",
-    "description": "【直播】开播/下播提醒 @全体成员",
-    "hint": "默认关闭。开启后每次开播、下播提醒都会 @全体成员；仅在支持 @全体成员 的平台生效，且机器人需有相应权限，否则可能发送失败。",
-    "default": false
-  },
-  "live_start_template": {
-    "type": "string",
-    "description": "【直播】开播提醒自定义文案",
-    "hint": "留空使用内置文案。可用占位符：{room_id} 房间号、{title} 直播标题、{up_name} 主播昵称、{url} 直播间链接。写成未知占位符会自动退回内置文案。",
-    "default": ""
-  },
-  "live_end_template": {
-    "type": "string",
-    "description": "【直播】下播提醒自定义文案",
-    "hint": "留空使用内置文案。可用占位符：{room_id} 房间号、{title} 直播标题、{url} 直播间链接。",
-    "default": ""
-  },
-  "live_quiet_hours": {
-    "type": "string",
-    "description": "【直播】提醒静默时段",
-    "hint": "留空关闭。写法如“23-7”（表示 23:00 到次日 07:00）或“0 到 8”。静默时段内开播/下播都不推送提醒，避免半夜刷屏；两端相同或格式错误视为关闭。",
-    "default": ""
-  },
-  "live_mention": {
-    "type": "string",
-    "description": "【直播】提醒时 @ 指定成员",
-    "hint": "留空不 @ 任何人。填写要提醒的 QQ 号，多个用英文逗号分隔，例如“10001,10002”。已开启“@全体成员”时该项不生效。",
-    "default": ""
-  },
-  "live_monitor_interval_seconds": {
-    "type": "int",
-    "description": "【直播/高级】开播轮询间隔（秒）",
-    "hint": "推荐 60，可填 30-600。间隔越短提醒越及时，但对 B 站接口的请求越频繁；修改后需要重载插件。",
-    "default": 60
-  },
-  "live_cache_seconds": {
-    "type": "int",
-    "description": "【直播/高级】直播信息缓存时间（秒）",
-    "hint": "推荐 60。直播状态变化很快，缓存时间过长会查询到过期的开播状态；填 0 关闭直播缓存。",
-    "default": 60
-  },
-  "yaohud_api_key": {
-    "type": "string",
-    "description": "【下载/语音转写】妖狐 API Key",
-    "hint": "开启视频下载或语音转写时必填；只填写 Key 本身，不要带引号。插件不会把 B 站 Cookie 发给妖狐。",
-    "obvious_hint": true,
-    "default": ""
-  },
-  "enable_video_download": {
-    "type": "bool",
-    "description": "【视频下载】开启关键词下载",
-    "hint": "新手默认关闭。开启后可使用卡片编号下载；若同时开启“解析后自动下载并发送”，则会自动下载 P1。需要妖狐 API Key。",
-    "default": false
-  },
-  "video_download_auto_send": {
-    "type": "bool",
-    "description": "【视频下载】解析后自动下载并发送",
-    "hint": "默认关闭。开启后，解析到视频会在卡片发送后自动下载并发送 P1，不再显示下载编号；仍受权限、时长、体积、次数、队列和并发限制。群聊中请谨慎开启。",
-    "default": false
-  },
-  "hide_download_hint_when_unavailable": {
-    "type": "bool",
-    "description": "【视频下载】不满足条件时隐藏提示",
-    "hint": "推荐开启。没有 Key、没有权限或视频超过时长上限时，不生成无效编号；文件大小仍会在实际下载时检查。",
-    "default": true
-  },
-  "video_download_keyword": {
-    "type": "string",
-    "description": "【视频下载】下载命令前缀",
-    "hint": "新手保持“视频下载”。最终命令示例：视频下载 482731；必须完整照抄卡片提示。",
-    "default": "视频下载"
-  },
-  "video_download_code_digits": {
-    "type": "int",
-    "description": "【视频下载】编号长度",
-    "hint": "推荐 6，可填 4-10。编号越长越不容易被猜中。",
-    "default": 6
-  },
-  "video_download_request_ttl_seconds": {
-    "type": "int",
-    "description": "【视频下载】编号有效期（秒）",
-    "hint": "推荐 300（5 分钟）。过期后必须重新发送视频链接获取新编号。",
-    "default": 300
-  },
-  "video_download_permission": {
-    "type": "string",
-    "description": "【视频下载】谁可以下载",
-    "hint": "推荐 all。admin 仅管理员；allowlist 允许管理员和下方白名单用户。",
-    "options": ["all", "admin", "allowlist"],
-    "default": "all"
-  },
-  "video_download_allowlist": {
-    "type": "string",
-    "description": "【视频下载】白名单用户 ID",
-    "hint": "仅在上项选择 allowlist 时生效。填写 QQ/用户 ID，多个用英文逗号分隔。",
-    "default": ""
-  },
-  "video_download_cooldown_seconds": {
-    "type": "int",
-    "description": "【视频下载/防刷】单用户冷却（秒）",
-    "hint": "推荐 30。用户两次成功下载至少间隔 30 秒；填 0 关闭。",
-    "default": 30
-  },
-  "video_download_daily_limit": {
-    "type": "int",
-    "description": "【视频下载/防刷】每日下载上限",
-    "hint": "推荐 5。填 0 关闭；统计保存在内存中，重启插件会重置。",
-    "default": 5
-  },
-  "video_download_max_concurrency": {
-    "type": "int",
-    "description": "【视频下载/高级】同时下载数",
-    "hint": "推荐 1。调大可能占满带宽和内存；修改后需要重载插件。",
-    "default": 1
-  },
-  "video_download_max_queue": {
-    "type": "int",
-    "description": "【视频下载/防刷】排队任务上限",
-    "hint": "推荐 10。只限制等待中的下载，队列满时新请求会提示稍后重试；填 0 关闭限制。",
-    "default": 10
-  },
-  "video_download_max_duration_seconds": {
-    "type": "int",
-    "description": "【视频下载/防刷】视频最长时长（秒）",
-    "hint": "推荐 900（15 分钟）。超过后拒绝下载；填 0 关闭时长限制。",
-    "default": 900
-  },
-  "video_download_max_mb": {
-    "type": "int",
-    "description": "【视频下载/防刷】视频最大体积（MB）",
-    "hint": "推荐 100。超过后停止下载并清理临时文件；视频会转 Base64 发送，建议不要调太大。",
-    "default": 100
-  },
-  "video_download_timeout_seconds": {
-    "type": "int",
-    "description": "【视频下载/高级】下载超时（秒）",
-    "hint": "推荐 180。网络较慢时可调大，避免任务过早失败。",
-    "default": 180
-  },
-  "enable_audio_download": {
-    "type": "bool",
-    "description": "【音频下载】开启关键词下载",
-    "hint": "默认关闭。开启后解析音频卡片会提示编号，可发送“音频下载 编号”获取音频文件；直链来自 B 站音频接口，不需要妖狐 API Key，与视频下载共用冷却、每日上限等限制。",
-    "default": false
-  },
-  "audio_download_keyword": {
-    "type": "string",
-    "description": "【音频下载】下载命令前缀",
-    "hint": "新手保持“音频下载”。最终命令示例：音频下载 482731；必须完整照抄卡片提示。",
-    "default": "音频下载"
-  },
-  "yaohud_output": {
-    "type": "string",
-    "description": "【高级】是否额外发送视频直链",
-    "hint": "推荐 off。link 会额外发送一个可能很快失效的直链；视频文件请使用关键词下载。",
-    "options": [
-      "off",
-      "link"
-    ],
-    "default": "off"
-  },
   "request_timeout_seconds": {
     "type": "int",
     "description": "【高级】B 站接口超时（秒）",
@@ -396,21 +182,5 @@
     "description": "【高级】长图缓存时间（秒）",
     "hint": "推荐 300。相同内容会复用已经生成的长图；填 0 关闭。",
     "default": 300
-  },
-  "render_mode": {
-    "type": "string",
-    "description": "【基础】输出样式",
-    "hint": "推荐 image_card 发送长图；服务器无法渲染长图时可改成 text。",
-    "options": [
-      "image_card",
-      "text"
-    ],
-    "default": "image_card"
-  },
-  "show_error_message": {
-    "type": "bool",
-    "description": "【基础】解析失败时发送提示",
-    "hint": "推荐开启。关闭后失败时不发错误提示，只记录日志。",
-    "default": true
   }
 }

@@ -1,8 +1,4 @@
-"""Generic bounded async TTL cache with in-flight request deduplication.
-
-Replaces the duplicated video/audio/content cache + inflight bookkeeping that
-previously lived across multiple copy-pasted blocks in main.py.
-"""
+"""Generic bounded async TTL cache with in-flight request deduplication."""
 
 from __future__ import annotations
 
@@ -34,6 +30,7 @@ class AsyncTTLCache(Generic[T]):
         fetcher: Callable[[], Awaitable[T]],
         *,
         copy_fn: Callable[[T], T] | None = None,
+        should_cache: Callable[[T], bool] | None = None,
     ) -> T:
         now = time.monotonic()
         async with self._lock:
@@ -55,7 +52,13 @@ class AsyncTTLCache(Generic[T]):
                 async with self._lock:
                     if self._inflight.get(key) is task:
                         self._inflight.pop(key, None)
-                    if succeeded and ttl > 0 and result is not None:
+                    cacheable = (
+                        succeeded
+                        and ttl > 0
+                        and result is not None
+                        and (should_cache(result) if should_cache is not None else True)
+                    )
+                    if cacheable:
                         written_at = time.monotonic()
                         stored = copy_fn(result) if copy_fn is not None else result
                         self._entries[key] = (written_at, written_at + ttl, stored)
