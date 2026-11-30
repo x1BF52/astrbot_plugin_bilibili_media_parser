@@ -161,6 +161,27 @@ class ResolveCacheAndImageCandidateTests(unittest.TestCase):
         self.assertIn("https://i0.hdslb.com/bfs/archive/cover.jpg", candidates)
         self.assertEqual(len(candidates), len(set(candidates)))
 
+    def test_ensure_buvid_backs_off_after_failure(self):
+        from bilibili_parser.api_client import BilibiliApiError
+
+        async def run():
+            client = BilibiliApiClient()
+            calls = 0
+
+            async def failing_get(url, **kwargs):
+                nonlocal calls
+                calls += 1
+                raise BilibiliApiError("spi unavailable")
+
+            client._get_json_url = failing_get
+            await client._ensure_buvid()
+            await client._ensure_buvid()
+            await client._ensure_buvid()
+            await client.close()
+            return calls
+
+        self.assertEqual(asyncio.run(run()), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

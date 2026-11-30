@@ -238,10 +238,9 @@ class SummaryTests(unittest.TestCase):
         self.plugin._get_video_info = fake_video_info
 
         event = FakeEvent()
-        asyncio.run(
-            _drain(self.plugin._handle_manual_summary(event, "BV1xx411c7mD"))
+        text = asyncio.run(
+            self.plugin._handle_manual_summary(event, "BV1xx411c7mD")
         )
-        text = "\n".join(item[1] for item in event.results)
         self.assertIn("【B站视频概要】测试视频标题", text)
         self.assertIn("这是模型生成的概要", text)
 
@@ -421,10 +420,8 @@ class MessageHandlingTests(unittest.TestCase):
     def test_extra_links_are_reported_instead_of_dropped_silently(self):
         plugin = make_plugin(max_links_per_message=1)
 
-        async def fake_handle_video(event, reference, *, state=None):
-            if state is not None:
-                state["handled"] = True
-            yield event.plain_result(f"已解析 {reference.value}")
+        async def fake_handle_video(event, reference):
+            return True, f"已解析 {reference.value}"
 
         plugin._handle_video = fake_handle_video
         event = FakeEvent(
@@ -572,8 +569,7 @@ class MessageHandlingTests(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             card = Path(tmp) / "card.jpg"
             card.write_text("x", encoding="utf-8")
-            now = time.monotonic()
-            plugin._card_cache["k"] = (now, str(card), now + 300)
+            plugin._card_cache.put("k", str(card), 300)
 
             async def fake_close():
                 return None
@@ -582,7 +578,7 @@ class MessageHandlingTests(unittest.TestCase):
             asyncio.run(plugin.terminate())
 
             self.assertFalse(card.exists())
-            self.assertEqual(plugin._card_cache, {})
+            self.assertEqual(len(plugin._card_cache), 0)
 
 
 class AuthCommandRuntimeTests(unittest.TestCase):

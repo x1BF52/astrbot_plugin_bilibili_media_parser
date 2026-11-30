@@ -17,6 +17,7 @@ from urllib.parse import urljoin, urlparse, urlsplit, urlunsplit
 import aiohttp
 from PIL import Image, ImageOps
 
+from .auth import clean_cookie_value
 from .cache import AsyncTTLCache
 from .extractor import (
     VideoReference,
@@ -244,6 +245,7 @@ class BilibiliApiClient:
         self._buvid3: str = ""
         self._buvid4: str = ""
         self._buvid_fetched_at: float = 0.0
+        self._buvid_failed_at: float = 0.0
         self._buvid_lock = asyncio.Lock()
         self._wbi_mixin_key: str = ""
         self._wbi_fetched_at: float = 0.0
@@ -282,13 +284,18 @@ class BilibiliApiClient:
         now = time.monotonic()
         if self._buvid3 and now - self._buvid_fetched_at < 12 * 3600:
             return
+        if not self._buvid3 and self._buvid_failed_at and now - self._buvid_failed_at < 60:
+            return
         async with self._buvid_lock:
             now = time.monotonic()
             if self._buvid3 and now - self._buvid_fetched_at < 12 * 3600:
                 return
+            if not self._buvid3 and self._buvid_failed_at and now - self._buvid_failed_at < 60:
+                return
             try:
                 data = await self._get_json_url(f"{API_BASE}/x/frontend/finger/spi")
             except BilibiliApiError:
+                self._buvid_failed_at = time.monotonic()
                 return
             payload = data.get("data") if isinstance(data, dict) else None
             if isinstance(payload, dict):
@@ -298,6 +305,9 @@ class BilibiliApiClient:
                     self._buvid3 = b3
                     self._buvid4 = b4
                     self._buvid_fetched_at = time.monotonic()
+                    self._buvid_failed_at = 0.0
+                    return
+            self._buvid_failed_at = time.monotonic()
 
     async def _get_wbi_mixin_key(self) -> str:
         """Fetch and cache the daily WBI mixin key from /x/web-interface/nav."""
@@ -863,17 +873,11 @@ class BilibiliApiClient:
     @staticmethod
     def _normalize_sessdata(value: str) -> str:
         """Accept a SESSDATA value without ever forwarding it to non-Bili hosts."""
-        return BilibiliApiClient._normalize_cookie_token(value, "SESSDATA")
+        return clean_cookie_value(value, "SESSDATA")
 
     @staticmethod
     def _normalize_cookie_token(value: str, name: str) -> str:
-        token = str(value or "").strip()
-        prefix = f"{name}="
-        if token.startswith(prefix):
-            token = token[len(prefix) :].split(";", 1)[0].strip()
-        if "\r" in token or "\n" in token:
-            return ""
-        return token
+        return clean_cookie_value(value, name)
 
     @staticmethod
     def _host_has_suffix(url: str, suffixes: tuple[str, ...]) -> bool:
@@ -914,16 +918,12 @@ class BilibiliApiClient:
             return 0
 
     @classmethod
-    def _comment_from_payload(
-        cls,
-        payload: Any,
-        *,
-        reply_limit: int,
-    ) -> FeaturedComment | None:
+    def _extract_comment_fields(
+        cls, payload: Any
+    ) -> tuple[str, str, str, int, str] | None:
         if not isinstance(payload, dict):
             return None
         content = payload.get("content")
-        member = payload.get("member")
         message = (
             str(content.get("message") or "").strip()
             if isinstance(content, dict)
@@ -931,11 +931,12 @@ class BilibiliApiClient:
         )
         if not message:
             return None
+        member = payload.get("member")
         author_name = (
             str(member.get("uname") or "").strip()
             if isinstance(member, dict)
             else ""
-        )
+        ) or "B站用户"
         author_face_url = (
             str(member.get("avatar") or "").strip()
             if isinstance(member, dict)
@@ -947,6 +948,25 @@ class BilibiliApiClient:
             if isinstance(reply_control, dict)
             else ""
         )
+        return (
+            author_name,
+            author_face_url,
+            message,
+            cls._as_int(payload.get("like")),
+            location,
+        )
+
+    @classmethod
+    def _comment_from_payload(
+        cls,
+        payload: Any,
+        *,
+        reply_limit: int,
+    ) -> FeaturedComment | None:
+        fields = cls._extract_comment_fields(payload)
+        if fields is None:
+            return None
+        author_name, author_face_url, message, like_count, location = fields
         replies = payload.get("replies")
         parsed_replies: list[CommentReply] = []
         if isinstance(replies, list) and reply_limit > 0:
@@ -964,47 +984,24 @@ class BilibiliApiClient:
                 if len(parsed_replies) >= reply_limit:
                     break
         return FeaturedComment(
-            author_name=author_name or "B站用户",
+            author_name=author_name,
             author_face_url=author_face_url,
             content=message,
-            like_count=cls._as_int(payload.get("like")),
+            like_count=like_count,
             replies=parsed_replies,
             location=location,
         )
 
     @classmethod
     def _reply_from_payload(cls, payload: Any) -> CommentReply | None:
-        if not isinstance(payload, dict):
+        fields = cls._extract_comment_fields(payload)
+        if fields is None:
             return None
-        content = payload.get("content")
-        member = payload.get("member")
-        message = (
-            str(content.get("message") or "").strip()
-            if isinstance(content, dict)
-            else ""
-        )
-        if not message:
-            return None
-        author_name = (
-            str(member.get("uname") or "").strip()
-            if isinstance(member, dict)
-            else ""
-        )
-        author_face_url = (
-            str(member.get("avatar") or "").strip()
-            if isinstance(member, dict)
-            else ""
-        )
-        reply_control = payload.get("reply_control")
-        location = (
-            str(reply_control.get("location") or "").strip()
-            if isinstance(reply_control, dict)
-            else ""
-        )
+        author_name, author_face_url, message, like_count, location = fields
         return CommentReply(
-            author_name=author_name or "B站用户",
+            author_name=author_name,
             author_face_url=author_face_url,
             content=message,
-            like_count=cls._as_int(payload.get("like")),
+            like_count=like_count,
             location=location,
         )

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, Callable
 from datetime import datetime
 import hashlib
 import json
@@ -66,6 +65,8 @@ _CARD_RENDER_OPTIONS: dict[str, Any] = {
     "scale": "css",
 }
 
+ReplyPayload = str | list[Any] | None
+
 
 class BilibiliParserPlugin(Star):
     """Automatically parse Bilibili video links and generate AI summaries."""
@@ -85,9 +86,11 @@ class BilibiliParserPlugin(Star):
         ).read_text(encoding="utf-8")
         self._video_cache: AsyncTTLCache[VideoInfo] = AsyncTTLCache(max_size=512)
         self._summary_cache: AsyncTTLCache[tuple[str, str]] = AsyncTTLCache(max_size=512)
-        self._card_cache: dict[str, tuple[float, str, float]] = {}
-        self._card_render_inflight: dict[str, asyncio.Task[str]] = {}
-        self._card_render_lock = asyncio.Lock()
+        self._card_cache: AsyncTTLCache[str] = AsyncTTLCache(
+            max_size=512,
+            is_valid=lambda p: Path(p).is_file(),
+            on_evict=self._delete_card_file,
+        )
 
         self._auth_store: BilibiliAuthStore | None = None
         self._auth_client = BilibiliAuthClient(self._client.get_session)
@@ -96,6 +99,7 @@ class BilibiliParserPlugin(Star):
         self._apply_effective_credentials()
         self._cookie_refresh_task: asyncio.Task | None = None
         self._qr_login_task: asyncio.Task | None = None
+
         self._up_store: UpSubscriptionStore | None = None
         self._up_store_file: Path | None = None
         self._up_monitor_lock = asyncio.Lock()
@@ -122,21 +126,30 @@ class BilibiliParserPlugin(Star):
             summary_target = self._parse_summary_command(message_text)
             if summary_target is not None:
                 handled = True
-                async for result in self._handle_manual_summary(event, summary_target):
+                result = await self._deliver(
+                    event, await self._handle_manual_summary(event, summary_target)
+                )
+                if result is not None:
                     yield result
                 return
 
             up_command = self._parse_up_monitor_command(message_text)
             if up_command is not None:
                 handled = True
-                async for result in self._handle_up_monitor_command(event, up_command):
+                result = await self._deliver(
+                    event, await self._handle_up_monitor_command(event, up_command)
+                )
+                if result is not None:
                     yield result
                 return
 
             auth_command = self._parse_auth_command(message_text)
             if auth_command is not None:
                 handled = True
-                async for result in self._handle_auth_command(event, auth_command):
+                result = await self._deliver(
+                    event, await self._handle_auth_command(event, auth_command)
+                )
+                if result is not None:
                     yield result
                 return
 
@@ -167,39 +180,37 @@ class BilibiliParserPlugin(Star):
                 return
 
             limit = self._config_int("max_links_per_message", 3, 1, 5)
-            video_state = {"handled": False}
             for reference in references[:limit]:
-                async for result in self._handle_video(
-                    event, reference, state=video_state
-                ):
+                ref_handled, payload = await self._handle_video(event, reference)
+                if ref_handled:
+                    handled = True
+                result = await self._deliver(event, payload)
+                if result is not None:
                     yield result
-            if video_state["handled"]:
-                handled = True
+
             dropped = len(references) - limit
             if dropped > 0 and handled:
                 notice = (
                     f"这条消息共有 {len(references)} 个 B 站视频链接，"
                     f"按上限只解析了前 {limit} 个，剩余 {dropped} 个请分开发送。"
                 )
-                delivered = await self._deliver_plain(event, notice)
-                if delivered is not None:
-                    yield delivered
+                result = await self._deliver(event, notice)
+                if result is not None:
+                    yield result
         except BilibiliApiError as exc:
             handled = True
             logger.warning(f"B站视频解析失败：{exc}")
             if bool(self.config.get("show_error_message", True)):
-                delivered = await self._deliver_plain(event, f"B站视频解析失败：{exc}")
-                if delivered is not None:
-                    yield delivered
+                result = await self._deliver(event, f"B站视频解析失败：{exc}")
+                if result is not None:
+                    yield result
         except Exception:
             handled = True
             logger.exception("B站视频解析发生未预期错误")
             if bool(self.config.get("show_error_message", True)):
-                delivered = await self._deliver_plain(
-                    event, "B站视频解析失败，请稍后重试。"
-                )
-                if delivered is not None:
-                    yield delivered
+                result = await self._deliver(event, "B站视频解析失败，请稍后重试。")
+                if result is not None:
+                    yield result
         finally:
             if handled:
                 event.stop_event()
@@ -240,17 +251,18 @@ class BilibiliParserPlugin(Star):
     def _should_send_video_url(self) -> bool:
         return bool(self.config.get("send_video_url", False))
 
-    async def _deliver_plain(self, event: AstrMessageEvent, text: str):
-        if self._bypass_reply_pipeline():
-            await event.send(MessageChain([Comp.Plain(text)]))
+    async def _deliver(self, event: AstrMessageEvent, payload: ReplyPayload):
+        if payload is None:
             return None
-        return event.plain_result(text)
-
-    async def _deliver_chain(self, event: AstrMessageEvent, chain: list[Any]):
+        if isinstance(payload, str):
+            if self._bypass_reply_pipeline():
+                await event.send(MessageChain([Comp.Plain(payload)]))
+                return None
+            return event.plain_result(payload)
         if self._bypass_reply_pipeline():
-            await event.send(MessageChain(chain))
+            await event.send(MessageChain(payload))
             return None
-        return event.chain_result(chain)
+        return event.chain_result(payload)
 
     # ------------------------------------------------------------------
     # B 站扫码登录与 Cookie 自动刷新
@@ -355,140 +367,133 @@ class BilibiliParserPlugin(Star):
         except (AttributeError, TypeError):
             return False
 
-    async def _handle_auth_command(self, event: AstrMessageEvent, action: str):
+    async def _handle_auth_command(
+        self, event: AstrMessageEvent, action: str
+    ) -> ReplyPayload:
         if not self._is_admin(event):
-            yield event.plain_result("仅管理员可使用 B 站登录管理命令。")
-            return
+            return "仅管理员可使用 B 站登录管理命令。"
 
         keyword = self._auth_keyword()
         if action == "help":
-            yield event.plain_result(
+            return (
                 f"B 站登录管理（仅管理员，建议私聊操作）：\n"
                 f"• {keyword} 扫码 — 生成 B 站登录二维码（支持自动刷新 Cookie）\n"
                 f"• {keyword} 状态 — 查看当前登录账号与自动刷新状态\n"
                 f"• {keyword} 刷新 — 立即检查并刷新 B 站 Cookie\n"
                 f"• {keyword} 退出 — 清除扫码登录保存的 Cookie"
             )
-            return
-
         if action == "status":
-            creds = self._effective_credentials()
-            if not creds.is_logged_in:
-                yield event.plain_result(
-                    f"当前未登录 B 站。可发送“{keyword} 扫码”登录，或在配置中填写 bilibili_sessdata。"
-                )
-                return
-            source_label = {
-                "qrcode": "扫码登录",
-                "refreshed": "扫码登录（已自动续期）",
-                "manual": "手动配置 bilibili_sessdata",
-            }.get(creds.source, creds.source or "未知")
-            lines = [f"凭证来源：{source_label}"]
-            if creds.can_refresh:
-                auto_text = "已开启" if self._cookie_auto_refresh_enabled() else "已关闭"
-                interval_h = self._config_int("cookie_refresh_interval_hours", 12, 1, 168)
-                lines.append(f"自动刷新：支持（后台任务{auto_text}，每 {interval_h} 小时检查）")
-            else:
-                lines.append("自动刷新：不支持（缺少 bili_jct / refresh_token，建议使用扫码登录）")
-            if creds.updated_at > 0:
-                try:
-                    updated_str = datetime.fromtimestamp(creds.updated_at).strftime(
-                        "%Y-%m-%d %H:%M:%S"
-                    )
-                    lines.append(f"最近更新：{updated_str}")
-                except (OSError, OverflowError, ValueError):
-                    pass
-            try:
-                nav = await self._auth_client.fetch_nav_user(creds)
-                if nav.is_login:
-                    vip_suffix = f"（{nav.vip_label}）" if nav.vip_label else ""
-                    lines.append(f"在线校验：已登录 — {nav.uname} (UID: {nav.mid}){vip_suffix}")
-                else:
-                    lines.append("在线校验：登录态已失效，请重新扫码登录")
-            except BilibiliAuthError as exc:
-                lines.append(f"在线校验失败：{exc}")
-            yield event.plain_result("\n".join(lines))
-            return
-
+            return await self._auth_status(keyword)
         if action == "refresh":
-            creds = self._effective_credentials()
-            if not creds.is_logged_in:
-                yield event.plain_result(f"当前未登录 B 站，请先发送“{keyword} 扫码”。")
-                return
-            if not creds.can_refresh:
-                yield event.plain_result(
-                    f"当前凭证为手动填写的 SESSDATA，缺少 refresh_token 无法自动刷新；请发送“{keyword} 扫码”重新登录。"
-                )
-                return
-            try:
-                refreshed, _ = await self._refresh_cookie_once(force=False)
-            except BilibiliAuthExpiredError as exc:
-                yield event.plain_result(str(exc))
-                return
-            except BilibiliAuthError as exc:
-                yield event.plain_result(f"刷新 Cookie 失败：{exc}")
-                return
-            if refreshed:
-                yield event.plain_result("B 站 Cookie 已刷新并保存。")
-            else:
-                yield event.plain_result("当前 B 站 Cookie 仍有效，暂不需要刷新。")
-            return
-
+            return await self._auth_refresh(keyword)
         if action == "logout":
-            if self._qr_login_task is not None and not self._qr_login_task.done():
-                self._qr_login_task.cancel()
-                self._qr_login_task = None
-            async with self._auth_lock:
-                removed = self._get_auth_store().clear()
-                self._credentials = BilibiliCredentials()
-                self._apply_effective_credentials()
-            if self._manual_credentials().is_logged_in:
-                yield event.plain_result(
-                    "已清除扫码登录凭证，当前已回退使用配置中的 bilibili_sessdata。"
-                )
-            elif removed:
-                yield event.plain_result("已清除 B 站登录凭证。")
-            else:
-                yield event.plain_result("当前没有已保存的扫码登录凭证。")
-            return
-
+            return await self._auth_logout()
         if action == "login":
-            if self._qr_login_task is not None and not self._qr_login_task.done():
-                self._qr_login_task.cancel()
-            try:
-                qr_session = await self._auth_client.generate_qrcode()
-                png_bytes = render_qrcode_png(qr_session.url)
-            except BilibiliAuthError as exc:
-                yield event.plain_result(f"生成 B 站登录二维码失败：{exc}")
-                return
+            return await self._auth_login(event.unified_msg_origin)
+        return None
 
-            qr_path: Path | None = None
+    async def _auth_status(self, keyword: str) -> str:
+        creds = self._effective_credentials()
+        if not creds.is_logged_in:
+            return (
+                f"当前未登录 B 站。可发送“{keyword} 扫码”登录，或在配置中填写 bilibili_sessdata。"
+            )
+        source_label = {
+            "qrcode": "扫码登录",
+            "refreshed": "扫码登录（已自动续期）",
+            "manual": "手动配置 bilibili_sessdata",
+        }.get(creds.source, creds.source or "未知")
+        lines = [f"凭证来源：{source_label}"]
+        if creds.can_refresh:
+            auto_text = "已开启" if self._cookie_auto_refresh_enabled() else "已关闭"
+            interval_h = self._config_int("cookie_refresh_interval_hours", 12, 1, 168)
+            lines.append(f"自动刷新：支持（后台任务{auto_text}，每 {interval_h} 小时检查）")
+        else:
+            lines.append("自动刷新：不支持（缺少 bili_jct / refresh_token，建议使用扫码登录）")
+        if creds.updated_at > 0:
             try:
-                with tempfile.NamedTemporaryFile(
-                    prefix="bili_qr_", suffix=".png", delete=False
-                ) as tmp_file:
-                    qr_path = Path(tmp_file.name)
-                    tmp_file.write(png_bytes)
-            except OSError as exc:
-                if qr_path is not None:
-                    self._delete_card_file(str(qr_path))
-                yield event.plain_result(f"保存二维码临时文件失败：{exc}")
-                return
-
-            self._qr_login_task = asyncio.create_task(
-                self._poll_qr_login(
-                    event.unified_msg_origin, qr_session.qrcode_key, qr_path
+                updated_str = datetime.fromtimestamp(creds.updated_at).strftime(
+                    "%Y-%m-%d %H:%M:%S"
                 )
+                lines.append(f"最近更新：{updated_str}")
+            except (OSError, OverflowError, ValueError):
+                pass
+        try:
+            nav = await self._auth_client.fetch_nav_user(creds)
+            if nav.is_login:
+                vip_suffix = f"（{nav.vip_label}）" if nav.vip_label else ""
+                lines.append(f"在线校验：已登录 — {nav.uname} (UID: {nav.mid}){vip_suffix}")
+            else:
+                lines.append("在线校验：登录态已失效，请重新扫码登录")
+        except BilibiliAuthError as exc:
+            lines.append(f"在线校验失败：{exc}")
+        return "\n".join(lines)
+
+    async def _auth_refresh(self, keyword: str) -> str:
+        creds = self._effective_credentials()
+        if not creds.is_logged_in:
+            return f"当前未登录 B 站，请先发送“{keyword} 扫码”。"
+        if not creds.can_refresh:
+            return (
+                f"当前凭证为手动填写的 SESSDATA，缺少 refresh_token 无法自动刷新；"
+                f"请发送“{keyword} 扫码”重新登录。"
             )
-            yield event.chain_result(
-                [
-                    Comp.Image.fromFileSystem(str(qr_path)),
-                    Comp.Plain(
-                        "请使用 B 站 App 扫描二维码并确认登录（约 3 分钟内有效，建议私聊操作）。"
-                    ),
-                ]
-            )
-            return
+        try:
+            refreshed, _ = await self._refresh_cookie_once(force=False)
+        except BilibiliAuthExpiredError as exc:
+            return str(exc)
+        except BilibiliAuthError as exc:
+            return f"刷新 Cookie 失败：{exc}"
+        return (
+            "B 站 Cookie 已刷新并保存。"
+            if refreshed
+            else "当前 B 站 Cookie 仍有效，暂不需要刷新。"
+        )
+
+    async def _auth_logout(self) -> str:
+        if self._qr_login_task is not None and not self._qr_login_task.done():
+            self._qr_login_task.cancel()
+            self._qr_login_task = None
+        async with self._auth_lock:
+            removed = self._get_auth_store().clear()
+            self._credentials = BilibiliCredentials()
+            self._apply_effective_credentials()
+        if self._manual_credentials().is_logged_in:
+            return "已清除扫码登录凭证，当前已回退使用配置中的 bilibili_sessdata。"
+        if removed:
+            return "已清除 B 站登录凭证。"
+        return "当前没有已保存的扫码登录凭证。"
+
+    async def _auth_login(self, umo: str) -> ReplyPayload:
+        if self._qr_login_task is not None and not self._qr_login_task.done():
+            self._qr_login_task.cancel()
+        try:
+            qr_session = await self._auth_client.generate_qrcode()
+            png_bytes = render_qrcode_png(qr_session.url)
+        except BilibiliAuthError as exc:
+            return f"生成 B 站登录二维码失败：{exc}"
+
+        qr_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                prefix="bili_qr_", suffix=".png", delete=False
+            ) as tmp_file:
+                qr_path = Path(tmp_file.name)
+                tmp_file.write(png_bytes)
+        except OSError as exc:
+            if qr_path is not None:
+                self._delete_card_file(str(qr_path))
+            return f"保存二维码临时文件失败：{exc}"
+
+        self._qr_login_task = asyncio.create_task(
+            self._poll_qr_login(umo, qr_session.qrcode_key, qr_path)
+        )
+        return [
+            Comp.Image.fromFileSystem(str(qr_path)),
+            Comp.Plain(
+                "请使用 B 站 App 扫描二维码并确认登录（约 3 分钟内有效，建议私聊操作）。"
+            ),
+        ]
 
     async def _poll_qr_login(
         self,
@@ -594,8 +599,7 @@ class BilibiliParserPlugin(Star):
     def _ensure_up_monitor_started(self) -> None:
         if not self._up_monitor_enabled():
             return
-        store = self._load_up_store_sync()
-        if not store.uids():
+        if not self._load_up_store_sync().uids():
             return
         if self._up_monitor_task is not None and not self._up_monitor_task.done():
             return
@@ -648,7 +652,6 @@ class BilibiliParserPlugin(Star):
                 continue
             if not new_videos:
                 continue
-            # 单次最多推送最新的 3 条，防止异常情况刷屏。
             for brief in new_videos[-3:]:
                 await self._notify_up_new_video(store, uid, brief)
             store.record_videos(uid, result)
@@ -685,20 +688,16 @@ class BilibiliParserPlugin(Star):
                 summary_source=summarized_video.summary_source,
                 featured_comments=commented_video.featured_comments,
             )
-            chain: MessageChain
+            text_fallback = (
+                f"{header}\n{build_text_fallback(full_video)}\n"
+                f"视频链接：{full_video.canonical_url}"
+            )
+            chain = MessageChain([Comp.Plain(text_fallback)])
             if use_image_card:
                 try:
                     image_path = await self._render_card(full_video, 1)
                 except Exception:
                     logger.exception("B站UP监控：长图渲染失败，改发文本总结")
-                    chain = MessageChain(
-                        [
-                            Comp.Plain(
-                                f"{header}\n{build_text_fallback(full_video)}\n"
-                                f"视频链接：{full_video.canonical_url}"
-                            )
-                        ]
-                    )
                 else:
                     summary_line = (
                         f"\nAI总结（{full_video.summary_source}）：\n{full_video.summary}"
@@ -713,15 +712,6 @@ class BilibiliParserPlugin(Star):
                             ),
                         ]
                     )
-            else:
-                chain = MessageChain(
-                    [
-                        Comp.Plain(
-                            f"{header}\n{build_text_fallback(full_video)}\n"
-                            f"视频链接：{full_video.canonical_url}"
-                        )
-                    ]
-                )
             await self._push_up_notice(store, uid, umo, chain)
 
     async def _push_up_notice(
@@ -751,151 +741,118 @@ class BilibiliParserPlugin(Star):
 
     async def _handle_up_monitor_command(
         self, event: AstrMessageEvent, command: tuple[str, int | None]
-    ) -> AsyncGenerator:
+    ) -> ReplyPayload:
         if bool(self.config.get("up_monitor_admin_only", False)) and not self._is_admin(
             event
         ):
-            delivered = await self._deliver_plain(
-                event, "仅管理员可操作 UP 主监控命令。"
-            )
-            if delivered is not None:
-                yield delivered
-            return
+            return "仅管理员可操作 UP 主监控命令。"
 
         action, uid = command
         keyword = self._up_monitor_keyword()
         if action == "help":
-            help_text = (
+            return (
                 "UP 主视频监控命令（使用 UID 识别）：\n"
                 f"• {keyword} 订阅 <UID> — 监控该 UP 主，发新视频时自动总结并发送（含视频链接）\n"
                 f"• {keyword} 取消 <UID> — 取消本会话对该 UP 主的监控\n"
                 f"• {keyword} 列表 — 查看本会话当前监控的 UP 主\n"
                 f"• {keyword} 清空 — 取消本会话全部 UP 主监控"
             )
-            delivered = await self._deliver_plain(event, help_text)
-            if delivered is not None:
-                yield delivered
-            return
 
         umo = event.unified_msg_origin
         store = await self._get_up_store()
         if action == "list":
-            uids = [item_uid for item_uid, target in store.items() if target == umo]
-            if not uids:
-                delivered = await self._deliver_plain(
-                    event, "本会话还没有监控任何 UP 主。"
-                )
-                if delivered is not None:
-                    yield delivered
-                return
-            lines = [f"本会话已监控 {len(uids)} 位 UP 主："]
-            for item_uid in uids:
-                name = store.up_name(item_uid)
-                label = f"{name} (UID: {item_uid})" if name else f"UID: {item_uid}"
-                lines.append(f"• {label}")
-            lines.append(f"取消监控：{keyword} 取消 <UID>；全部取消：{keyword} 清空")
-            delivered = await self._deliver_plain(event, "\n".join(lines))
-            if delivered is not None:
-                yield delivered
-            return
-
+            return self._up_list(store, umo, keyword)
         if action == "clear":
-            count = store.remove_umo(umo)
-            for item_uid, target in list(self._up_notify_failures):
-                if target == umo:
-                    self._up_notify_failures.pop((item_uid, target), None)
-            await self._save_up_store()
-            msg = (
-                f"已取消本会话的 {count} 个 UP 主监控。"
-                if count
-                else "本会话没有可取消的 UP 主监控。"
-            )
-            delivered = await self._deliver_plain(event, msg)
-            if delivered is not None:
-                yield delivered
-            return
-
+            return await self._up_clear(store, umo)
         if action == "subscribe":
-            if not self._up_monitor_enabled():
-                delivered = await self._deliver_plain(
-                    event, "UP 主监控功能未开启，请先在插件后台打开 enable_up_monitor。"
-                )
-                if delivered is not None:
-                    yield delivered
-                return
             assert uid is not None
-            name_res, videos_res = await asyncio.gather(
-                self._client.fetch_up_name(uid),
-                self._client.fetch_up_latest_videos(uid, limit=5),
-                return_exceptions=True,
-            )
-            if isinstance(name_res, BilibiliApiError):
-                delivered = await self._deliver_plain(
-                    event, f"查询 UP 主失败：{name_res}"
-                )
-                if delivered is not None:
-                    yield delivered
-                return
-            if isinstance(name_res, BaseException):
-                logger.warning("B站UP监控：查询 UP 主 %s 失败：%s", uid, name_res)
-                delivered = await self._deliver_plain(
-                    event, f"查询 UP 主失败：{name_res}"
-                )
-                if delivered is not None:
-                    yield delivered
-                return
-            up_name = str(name_res)
-            if isinstance(videos_res, BaseException):
-                logger.warning(
-                    "B站UP监控：初始化 UID %s 最新视频基线失败：%s",
-                    uid,
-                    videos_res,
-                )
-                initial_videos: list[UpVideoBrief] = []
-            else:
-                initial_videos = list(videos_res)
-
-            changed, msg = store.add(
-                uid,
-                umo,
-                up_name=up_name,
-                initial_videos=initial_videos,
-            )
-            if not changed:
-                delivered = await self._deliver_plain(event, msg)
-                if delivered is not None:
-                    yield delivered
-                return
-            self._up_notify_failures.pop((uid, umo), None)
-            await self._save_up_store()
-            self._ensure_up_monitor_started()
-            latest_hint = (
-                f"\n当前最新视频：《{initial_videos[0].title}》({initial_videos[0].bvid})"
-                if initial_videos
-                else ""
-            )
-            delivered = await self._deliver_plain(
-                event,
-                f"已开始监控 UP 主「{up_name}」(UID: {uid})，"
-                f"发布新视频时将自动总结并发送（含视频链接）。{latest_hint}",
-            )
-            if delivered is not None:
-                yield delivered
-            return
-
-        # action == "unsubscribe"
+            return await self._up_subscribe(store, umo, uid)
         assert uid is not None
+        return await self._up_unsubscribe(store, umo, uid)
+
+    @staticmethod
+    def _up_list(store: UpSubscriptionStore, umo: str, keyword: str) -> str:
+        uids = [item_uid for item_uid, target in store.items() if target == umo]
+        if not uids:
+            return "本会话还没有监控任何 UP 主。"
+        lines = [f"本会话已监控 {len(uids)} 位 UP 主："]
+        for item_uid in uids:
+            name = store.up_name(item_uid)
+            label = f"{name} (UID: {item_uid})" if name else f"UID: {item_uid}"
+            lines.append(f"• {label}")
+        lines.append(f"取消监控：{keyword} 取消 <UID>；全部取消：{keyword} 清空")
+        return "\n".join(lines)
+
+    async def _up_clear(self, store: UpSubscriptionStore, umo: str) -> str:
+        count = store.remove_umo(umo)
+        for item_uid, target in list(self._up_notify_failures):
+            if target == umo:
+                self._up_notify_failures.pop((item_uid, target), None)
+        await self._save_up_store()
+        return (
+            f"已取消本会话的 {count} 个 UP 主监控。"
+            if count
+            else "本会话没有可取消的 UP 主监控。"
+        )
+
+    async def _up_subscribe(
+        self, store: UpSubscriptionStore, umo: str, uid: int
+    ) -> str:
+        if not self._up_monitor_enabled():
+            return "UP 主监控功能未开启，请先在插件后台打开 enable_up_monitor。"
+        name_res, videos_res = await asyncio.gather(
+            self._client.fetch_up_name(uid),
+            self._client.fetch_up_latest_videos(uid, limit=5),
+            return_exceptions=True,
+        )
+        if isinstance(name_res, BaseException):
+            if not isinstance(name_res, BilibiliApiError):
+                logger.warning("B站UP监控：查询 UP 主 %s 失败：%s", uid, name_res)
+            return f"查询 UP 主失败：{name_res}"
+
+        up_name = str(name_res)
+        if isinstance(videos_res, BaseException):
+            logger.warning(
+                "B站UP监控：初始化 UID %s 最新视频基线失败：%s",
+                uid,
+                videos_res,
+            )
+            initial_videos: list[UpVideoBrief] = []
+        else:
+            initial_videos = list(videos_res)
+
+        changed, msg = store.add(
+            uid,
+            umo,
+            up_name=up_name,
+            initial_videos=initial_videos,
+        )
+        if not changed:
+            return msg
+        self._up_notify_failures.pop((uid, umo), None)
+        await self._save_up_store()
+        self._ensure_up_monitor_started()
+        latest_hint = (
+            f"\n当前最新视频：《{initial_videos[0].title}》({initial_videos[0].bvid})"
+            if initial_videos
+            else ""
+        )
+        return (
+            f"已开始监控 UP 主「{up_name}」(UID: {uid})，"
+            f"发布新视频时将自动总结并发送（含视频链接）。{latest_hint}"
+        )
+
+    async def _up_unsubscribe(
+        self, store: UpSubscriptionStore, umo: str, uid: int
+    ) -> str:
         up_name = store.up_name(uid)
         changed, msg = store.remove(uid, umo)
-        if changed:
-            self._up_notify_failures.pop((uid, umo), None)
-            await self._save_up_store()
-            label = f"「{up_name}」(UID: {uid})" if up_name else f"UID {uid}"
-            delivered = await self._deliver_plain(event, f"已取消对 {label} 的监控。")
-        else:
-            delivered = await self._deliver_plain(event, msg)
-        if delivered is not None:
-            yield delivered
+        if not changed:
+            return msg
+        self._up_notify_failures.pop((uid, umo), None)
+        await self._save_up_store()
+        label = f"「{up_name}」(UID: {uid})" if up_name else f"UID {uid}"
+        return f"已取消对 {label} 的监控。"
 
     # ------------------------------------------------------------------
     # 视频解析与 AI 总结
@@ -905,31 +862,24 @@ class BilibiliParserPlugin(Star):
         self,
         event: AstrMessageEvent,
         reference: VideoReference,
-        *,
-        state: dict[str, bool] | None = None,
-    ) -> AsyncGenerator:
-        """Handle one video reference (BV/AV, short link, or QQ card title)."""
+    ) -> tuple[bool, ReplyPayload]:
+        """Handle one video reference; return (handled, payload)."""
         reserved_scope = ""
         reserved_video_id = ""
         try:
             try:
                 resolved = await self._client.resolve_reference(reference)
             except NonVideoBilibiliError:
-                return
+                return False, None
             except BilibiliApiError as exc:
-                if state is not None:
-                    state["handled"] = True
                 logger.warning(f"B站链接解析失败：{exc}")
-                if bool(self.config.get("show_error_message", True)):
-                    delivered = await self._deliver_plain(
-                        event, f"B站链接解析失败：{exc}"
-                    )
-                    if delivered is not None:
-                        yield delivered
-                return
+                err = (
+                    f"B站链接解析失败：{exc}"
+                    if bool(self.config.get("show_error_message", True))
+                    else None
+                )
+                return True, err
 
-            if state is not None:
-                state["handled"] = True
             scope = self._duplicate_scope(event)
             if await self._duplicate_guard.check_and_mark(
                 scope, resolved.canonical_id
@@ -940,27 +890,20 @@ class BilibiliParserPlugin(Star):
                         "检测到短时间内重复发送的 B 站链接，已拒绝重复解析。",
                     )
                 ).strip()
-                if notice:
-                    delivered = await self._deliver_plain(event, notice)
-                    if delivered is not None:
-                        yield delivered
-                return
+                return True, (notice or None)
             reserved_scope = scope
             reserved_video_id = resolved.canonical_id
 
             video = await self._get_video_info(resolved)
-            if state is not None:
-                state["handled"] = True
             page = max(min(int(reference.page or 1), video.page_count), 1)
             use_image_card = self.config.get("render_mode", "image_card") != "text"
 
             # 若长图与 AI 概要均已命中缓存，直接跳过评论接口请求与二次渲染。
-            cached_card_path = self._try_cached_card_for_video(video, page) if use_image_card else ""
+            cached_card_path = (
+                self._try_cached_card_for_video(video, page) if use_image_card else ""
+            )
             if cached_card_path:
-                delivered = await self._deliver_video_card(event, video, cached_card_path)
-                if delivered is not None:
-                    yield delivered
-                return
+                return True, self._build_video_card_chain(video, cached_card_path)
 
             summarized_video, commented_video = await asyncio.gather(
                 self._with_optional_summary(event, video),
@@ -974,57 +917,44 @@ class BilibiliParserPlugin(Star):
             )
 
             if not use_image_card:
-                delivered = await self._deliver_plain(
-                    event, self._format_text_reply(video)
-                )
-                if delivered is not None:
-                    yield delivered
-            else:
-                try:
-                    image_path = await self._render_card(video, page)
-                except Exception:
-                    logger.exception("B站视频解析：长图卡片渲染失败，已降级为文本")
-                    delivered = await self._deliver_plain(
-                        event, self._format_text_reply(video)
-                    )
-                    if delivered is not None:
-                        yield delivered
-                else:
-                    delivered = await self._deliver_video_card(event, video, image_path)
-                    if delivered is not None:
-                        yield delivered
+                return True, self._format_text_reply(video)
+
+            try:
+                image_path = await self._render_card(video, page)
+            except Exception:
+                logger.exception("B站视频解析：长图卡片渲染失败，已降级为文本")
+                return True, self._format_text_reply(video)
+            return True, self._build_video_card_chain(video, image_path)
         except BilibiliApiError as exc:
             if reserved_scope and reserved_video_id:
-                await self._duplicate_guard.forget(
-                    reserved_scope, reserved_video_id
-                )
+                await self._duplicate_guard.forget(reserved_scope, reserved_video_id)
             # 裸 av 号（非链接）在日常聊天中偶发误匹配时若接口返回 -400/-404，静默放行避免打扰。
             if reference.kind == "aid" and any(
                 code in str(exc) for code in ("-400", "-404")
             ):
-                logger.info("B站视频解析：裸 av 号 %s 未找到有效视频，已忽略：%s", reference.value, exc)
-                if state is not None:
-                    state["handled"] = False
-                return
-            if state is not None:
-                state["handled"] = True
+                logger.info(
+                    "B站视频解析：裸 av 号 %s 未找到有效视频，已忽略：%s",
+                    reference.value,
+                    exc,
+                )
+                return False, None
             logger.warning(f"B站视频解析失败：{exc}")
-            if bool(self.config.get("show_error_message", True)):
-                delivered = await self._deliver_plain(event, f"B站视频解析失败：{exc}")
-                if delivered is not None:
-                    yield delivered
+            err = (
+                f"B站视频解析失败：{exc}"
+                if bool(self.config.get("show_error_message", True))
+                else None
+            )
+            return True, err
         except Exception:
             if reserved_scope and reserved_video_id:
-                await self._duplicate_guard.forget(
-                    reserved_scope, reserved_video_id
-                )
+                await self._duplicate_guard.forget(reserved_scope, reserved_video_id)
             logger.exception("B站视频解析发生未预期错误")
-            if bool(self.config.get("show_error_message", True)):
-                delivered = await self._deliver_plain(
-                    event, "B站视频解析失败，请稍后重试。"
-                )
-                if delivered is not None:
-                    yield delivered
+            err = (
+                "B站视频解析失败，请稍后重试。"
+                if bool(self.config.get("show_error_message", True))
+                else None
+            )
+            return True, err
 
     def _format_text_reply(self, video: VideoInfo) -> str:
         text = build_text_fallback(video)
@@ -1032,13 +962,11 @@ class BilibiliParserPlugin(Star):
             return self._with_source_link(text, video)
         return text
 
-    async def _deliver_video_card(
-        self, event: AstrMessageEvent, video: VideoInfo, image_path: str
-    ):
+    def _build_video_card_chain(self, video: VideoInfo, image_path: str) -> list[Any]:
         chain_items: list[Any] = [Comp.Image.fromFileSystem(image_path)]
         if self._should_send_video_url():
             chain_items.append(Comp.Plain(f"B站视频源链接：\n{video.canonical_url}"))
-        return await self._deliver_chain(event, chain_items)
+        return chain_items
 
     def _try_cached_card_for_video(self, video: VideoInfo, page: int) -> str:
         if self._config_int("card_cache_seconds", 300, 0, 3600) <= 0:
@@ -1055,7 +983,7 @@ class BilibiliParserPlugin(Star):
                 summary=cached_summary[0],
                 summary_source=cached_summary[1],
             )
-        return self._cached_card_path(self._card_cache_key(candidate, page))
+        return self._card_cache.peek(self._card_cache_key(candidate, page)) or ""
 
     async def _get_video_info(self, resolved: ResolvedVideo) -> VideoInfo:
         ttl = self._config_int("video_cache_seconds", 300, 0, 86400)
@@ -1219,74 +1147,40 @@ class BilibiliParserPlugin(Star):
 
     async def _handle_manual_summary(
         self, event: AstrMessageEvent, target: str
-    ) -> AsyncGenerator:
+    ) -> ReplyPayload:
         """按需用一次 AI 概要，绕开 enable_ai_summary 的全局开关。"""
         keyword = self._summary_keyword()
         if not target:
-            delivered = await self._deliver_plain(
-                event, f"用法：{keyword} <B站视频链接或 BV/av 编号>"
-            )
-            if delivered is not None:
-                yield delivered
-            return
+            return f"用法：{keyword} <B站视频链接或 BV/av 编号>"
         reference = extract_video_reference(target)
         if reference is None:
-            delivered = await self._deliver_plain(
-                event,
+            return (
                 f"没有从“{target}”里识别出 B 站视频编号。"
-                f"用法：{keyword} <视频链接或 BV/av 编号>",
+                f"用法：{keyword} <视频链接或 BV/av 编号>"
             )
-            if delivered is not None:
-                yield delivered
-            return
         try:
             resolved = await self._client.resolve_reference(reference)
         except NonVideoBilibiliError:
-            delivered = await self._deliver_plain(
-                event, f"{keyword} 仅支持 B 站视频内容。"
-            )
-            if delivered is not None:
-                yield delivered
-            return
+            return f"{keyword} 仅支持 B 站视频内容。"
         except BilibiliApiError as exc:
             logger.warning(f"B站手动总结：解析失败：{exc}")
-            delivered = await self._deliver_plain(event, f"概要生成失败：{exc}")
-            if delivered is not None:
-                yield delivered
-            return
+            return f"概要生成失败：{exc}"
 
-        async for result in self._reply_video_manual_summary(event, resolved):
-            yield result
-
-    async def _reply_video_manual_summary(
-        self, event: AstrMessageEvent, resolved: ResolvedVideo
-    ) -> AsyncGenerator:
         try:
             video = await self._get_video_info(resolved)
             summarized = await self._with_optional_summary(event, video, force=True)
         except BilibiliApiError as exc:
             logger.warning(f"B站视频概要：手动总结失败：{exc}")
-            delivered = await self._deliver_plain(event, f"视频概要生成失败：{exc}")
-            if delivered is not None:
-                yield delivered
-            return
+            return f"视频概要生成失败：{exc}"
         if not summarized.summary:
-            delivered = await self._deliver_plain(
-                event,
-                f"{summarized.canonical_id} 没有生成概要：这个视频没有可用字幕。",
-            )
-            if delivered is not None:
-                yield delivered
-            return
+            return f"{summarized.canonical_id} 没有生成概要：这个视频没有可用字幕。"
         summary_text = (
             f"【B站视频概要】{summarized.title}\n"
             f"（依据：{summarized.summary_source}）\n{summarized.summary}"
         )
         if self._should_send_video_url():
             summary_text += f"\n{summarized.canonical_url}"
-        delivered = await self._deliver_plain(event, summary_text)
-        if delivered is not None:
-            yield delivered
+        return summary_text
 
     async def _with_featured_comments(self, video: VideoInfo) -> VideoInfo:
         candidate_limit = self._config_int(
@@ -1347,75 +1241,19 @@ class BilibiliParserPlugin(Star):
                 qr_src=make_qr_data_uri(video.canonical_url),
                 current_page=page,
             )
-            return await self._render_html_card(self._template, data)
+            return await self.html_render(
+                self._template,
+                data,
+                return_url=False,
+                options=dict(_CARD_RENDER_OPTIONS),
+            )
 
-        return await self._render_card_with_cache(cache_key, card_ttl, build)
-
-    async def _render_html_card(self, template: str, data: dict[str, Any]) -> str:
-        return await self.html_render(
-            template,
-            data,
-            return_url=False,
-            options=dict(_CARD_RENDER_OPTIONS),
+        return await self._card_cache.get_or_fetch(
+            cache_key,
+            card_ttl,
+            build,
+            should_cache=bool,
         )
-
-    async def _render_card_with_cache(
-        self,
-        cache_key: str,
-        card_ttl: int,
-        builder: Callable[[], Any],
-    ) -> str:
-        """Render a card image with TTL caching and concurrent-render coalescing."""
-        async with self._card_render_lock:
-            cached_path = self._cached_card_path(cache_key)
-            if cached_path:
-                return cached_path
-            task = self._card_render_inflight.get(cache_key)
-            if task is None:
-                task = asyncio.create_task(builder())
-                self._card_render_inflight[cache_key] = task
-
-        succeeded = False
-        image_path = ""
-        try:
-            image_path = await task
-            succeeded = True
-        finally:
-            if task.done():
-                async with self._card_render_lock:
-                    if self._card_render_inflight.get(cache_key) is task:
-                        self._card_render_inflight.pop(cache_key, None)
-                    if succeeded and image_path:
-                        self._store_card_cache_entry(
-                            cache_key, time.monotonic(), image_path, card_ttl
-                        )
-        return image_path
-
-    def _prune_card_cache(self) -> None:
-        if len(self._card_cache) <= 512:
-            return
-        now = time.monotonic()
-        kept: dict[str, tuple[float, str, float]] = {}
-        for cache_key, entry in self._card_cache.items():
-            if entry[2] > now:
-                kept[cache_key] = entry
-            else:
-                self._delete_card_file(entry[1])
-        self._card_cache = kept
-        while len(self._card_cache) > 512:
-            oldest_key = next(iter(self._card_cache))
-            self._delete_card_file(self._card_cache[oldest_key][1])
-            self._card_cache.pop(oldest_key, None)
-
-    def _cached_card_path(self, cache_key: str) -> str:
-        entry = self._card_cache.get(cache_key)
-        if entry is None:
-            return ""
-        if entry[2] <= time.monotonic():
-            self._card_cache.pop(cache_key, None)
-            self._delete_card_file(entry[1])
-            return ""
-        return entry[1] if Path(entry[1]).is_file() else ""
 
     @staticmethod
     def _delete_card_file(path: str) -> None:
@@ -1425,17 +1263,6 @@ class BilibiliParserPlugin(Star):
                 card_path.unlink()
         except OSError:
             pass
-
-    def _store_card_cache_entry(
-        self, cache_key: str, now: float, image_path: str, ttl: int
-    ) -> None:
-        if ttl <= 0:
-            return
-        previous = self._card_cache.pop(cache_key, None)
-        if previous and previous[1] != image_path:
-            self._delete_card_file(previous[1])
-        self._card_cache[cache_key] = (now, image_path, now + ttl)
-        self._prune_card_cache()
 
     @staticmethod
     def _with_source_link(text: str, item: Any) -> str:
@@ -1488,14 +1315,7 @@ class BilibiliParserPlugin(Star):
     async def terminate(self) -> None:
         await self._video_cache.cancel_all()
         await self._summary_cache.cancel_all()
-        for task in self._card_render_inflight.values():
-            if not task.done():
-                task.cancel()
-        if self._card_render_inflight:
-            await asyncio.gather(
-                *self._card_render_inflight.values(), return_exceptions=True
-            )
-        self._card_render_inflight.clear()
+        await self._card_cache.cancel_all()
         for task_attr in (
             "_cookie_refresh_task",
             "_qr_login_task",
@@ -1509,7 +1329,4 @@ class BilibiliParserPlugin(Star):
                 except asyncio.CancelledError:
                     pass
                 setattr(self, task_attr, None)
-        for entry in self._card_cache.values():
-            self._delete_card_file(entry[1])
-        self._card_cache.clear()
         await self._client.close()

@@ -47,7 +47,8 @@ class BilibiliAuthExpiredError(BilibiliAuthError):
     """Raised when the current Bilibili Cookie has already expired (-101)."""
 
 
-def _clean_cookie_value(value: str, key_name: str = "") -> str:
+def clean_cookie_value(value: str, key_name: str = "") -> str:
+    """Normalize a Bilibili cookie token and strip any CRLF injection characters."""
     text = str(value or "").strip()
     if key_name:
         prefix = f"{key_name}="
@@ -56,6 +57,9 @@ def _clean_cookie_value(value: str, key_name: str = "") -> str:
     if "\r" in text or "\n" in text:
         return ""
     return text
+
+
+_clean_cookie_value = clean_cookie_value
 
 
 @dataclass(frozen=True, slots=True)

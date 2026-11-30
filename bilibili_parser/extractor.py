@@ -206,6 +206,40 @@ def _mask_non_bilibili_urls(text: str) -> str:
     return _HTTP_URL_RE.sub(replace, text)
 
 
+def _iter_object_children(
+    obj: Any, *, ignored_fields: frozenset[str]
+) -> Iterator[Any]:
+    """Yield nested field values from pydantic models, __dict__ objects, or __slots__ objects."""
+    model_dump = getattr(obj, "model_dump", None)
+    if callable(model_dump):
+        try:
+            dumped = model_dump()
+        except Exception:
+            dumped = None
+        if dumped is not None:
+            yield dumped
+            return
+
+    attributes = getattr(obj, "__dict__", None)
+    if isinstance(attributes, dict):
+        for key, item in attributes.items():
+            if isinstance(key, str) and key.lower() in ignored_fields:
+                continue
+            yield item
+
+    for cls in type(obj).__mro__:
+        slots = getattr(cls, "__slots__", ())
+        if isinstance(slots, str):
+            slots = (slots,)
+        for slot in slots:
+            if slot.startswith("__") or slot.lower() in ignored_fields:
+                continue
+            try:
+                yield getattr(obj, slot)
+            except AttributeError:
+                continue
+
+
 def _iter_strings(
     value: Any, *, depth: int = 0, seen: set[int] | None = None
 ) -> Iterator[str]:
@@ -238,31 +272,8 @@ def _iter_strings(
             yield from _iter_strings(item, depth=depth + 1, seen=seen)
         return
 
-    model_dump = getattr(value, "model_dump", None)
-    if callable(model_dump):
-        try:
-            yield from _iter_strings(model_dump(), depth=depth + 1, seen=seen)
-            return
-        except Exception:
-            pass
-
-    attributes = getattr(value, "__dict__", None)
-    if isinstance(attributes, dict):
-        yield from _iter_strings(attributes, depth=depth + 1, seen=seen)
-
-    # 兼容 dataclass(slots=True) / 普通 __slots__ 消息组件对象。
-    for cls in type(value).__mro__:
-        slots = getattr(cls, "__slots__", ())
-        if isinstance(slots, str):
-            slots = (slots,)
-        for slot in slots:
-            if slot.startswith("__") or slot.lower() in _IGNORED_LINK_SCAN_FIELDS:
-                continue
-            try:
-                slot_val = getattr(value, slot)
-            except AttributeError:
-                continue
-            yield from _iter_strings(slot_val, depth=depth + 1, seen=seen)
+    for child in _iter_object_children(value, ignored_fields=_IGNORED_LINK_SCAN_FIELDS):
+        yield from _iter_strings(child, depth=depth + 1, seen=seen)
 
 
 def _reference_from_text(value: str, source: str) -> VideoReference | None:
@@ -304,35 +315,11 @@ def _reference_from_text(value: str, source: str) -> VideoReference | None:
     return VideoReference("url", url, source)
 
 
-def extract_video_reference(*payloads: Any) -> VideoReference | None:
-    """Find the first video reference in text, components, or raw adapter JSON."""
-    for index, payload in enumerate(payloads):
-        source = "message" if index == 0 else "raw_message"
-        for value in _iter_strings(payload):
-            reference = _reference_from_text(value, source)
-            if reference:
-                return reference
-
-            # Some OneBot JSON components keep the mini-app payload as JSON text.
-            stripped = value.strip()
-            if stripped.startswith(("{", "[")):
-                try:
-                    decoded = json.loads(stripped)
-                except (json.JSONDecodeError, TypeError):
-                    continue
-                for nested in _iter_strings(decoded):
-                    reference = _reference_from_text(nested, "mini_program")
-                    if reference:
-                        return reference
-    return None
-
-
-def _collect_references_from_string(
+def _iter_references_from_string(
     value: str,
     source: str,
-    references: list[VideoReference],
     seen: set[tuple[str, str]],
-) -> None:
+) -> Iterator[VideoReference]:
     stripped = value.strip()
     if stripped.startswith(("{", "[")):
         try:
@@ -341,9 +328,7 @@ def _collect_references_from_string(
             decoded = None
         if decoded is not None:
             for nested in _iter_strings(decoded):
-                _collect_references_from_string(
-                    nested, "mini_program", references, seen
-                )
+                yield from _iter_references_from_string(nested, "mini_program", seen)
             return
 
     for token in _TOKEN_SPLIT_RE.split(_decode_text(value)):
@@ -354,16 +339,27 @@ def _collect_references_from_string(
         if key in seen:
             continue
         seen.add(key)
-        references.append(reference)
+        yield reference
+
+
+def extract_video_reference(*payloads: Any) -> VideoReference | None:
+    """Find the first video reference in text, components, or raw adapter JSON."""
+    seen: set[tuple[str, str]] = set()
+    for index, payload in enumerate(payloads):
+        source = "message" if index == 0 else "raw_message"
+        for value in _iter_strings(payload):
+            for reference in _iter_references_from_string(value, source, seen):
+                return reference
+    return None
 
 
 def extract_video_references(*payloads: Any) -> list[VideoReference]:
     """Find every distinct Bilibili video reference, in order of first appearance."""
-    references: list[VideoReference] = []
     seen: set[tuple[str, str]] = set()
+    references: list[VideoReference] = []
     for payload in payloads:
         for value in _iter_strings(payload):
-            _collect_references_from_string(value, "message", references, seen)
+            references.extend(_iter_references_from_string(value, "message", seen))
     return references
 
 
@@ -492,40 +488,10 @@ def _extract_title_from_card_dict(
                 return found
         return None
 
-    model_dump = getattr(data, "model_dump", None)
-    if callable(model_dump):
-        try:
-            return _extract_title_from_card_dict(
-                model_dump(), depth=depth + 1, seen=seen
-            )
-        except Exception:
-            pass
-
-    attributes = getattr(data, "__dict__", None)
-    if isinstance(attributes, dict):
-        filtered_attrs = {
-            k: v
-            for k, v in attributes.items()
-            if not (isinstance(k, str) and k.lower() in _IGNORED_CONTAINER_FIELDS)
-        }
-        found = _extract_title_from_card_dict(filtered_attrs, depth=depth + 1, seen=seen)
+    for child in _iter_object_children(data, ignored_fields=_IGNORED_CONTAINER_FIELDS):
+        found = _extract_title_from_card_dict(child, depth=depth + 1, seen=seen)
         if found:
             return found
-
-    for cls in type(data).__mro__:
-        slots = getattr(cls, "__slots__", ())
-        if isinstance(slots, str):
-            slots = (slots,)
-        for slot in slots:
-            if slot.startswith("__") or slot.lower() in _IGNORED_CONTAINER_FIELDS:
-                continue
-            try:
-                slot_val = getattr(data, slot)
-            except AttributeError:
-                continue
-            found = _extract_title_from_card_dict(slot_val, depth=depth + 1, seen=seen)
-            if found:
-                return found
     return None
 
 

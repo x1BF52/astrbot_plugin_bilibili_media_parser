@@ -84,6 +84,28 @@ class AsyncTTLCacheTests(unittest.IsolatedAsyncioTestCase):
             await task
         self.assertEqual(len(cache), 0)
 
+    async def test_on_evict_and_is_valid_callbacks(self):
+        evicted: list[str] = []
+        valid_values = {"a", "b", "c"}
+        cache: AsyncTTLCache[str] = AsyncTTLCache(
+            max_size=2,
+            is_valid=lambda v: v in valid_values,
+            on_evict=evicted.append,
+        )
+        cache.put("k1", "a", 60)
+        cache.put("k2", "b", 60)
+        # Adding a 3rd entry evicts "a"
+        cache.put("k3", "c", 60)
+        self.assertEqual(evicted, ["a"])
+
+        # Invalidating "b" causes peek to miss and evict "b"
+        valid_values.remove("b")
+        self.assertIsNone(cache.peek("k2"))
+        self.assertEqual(evicted, ["a", "b"])
+
+        cache.clear()
+        self.assertEqual(evicted, ["a", "b", "c"])
+
 
 if __name__ == "__main__":
     unittest.main()
