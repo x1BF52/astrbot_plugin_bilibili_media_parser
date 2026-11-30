@@ -36,8 +36,12 @@ def _escape(value: Any) -> str:
     return html.escape(str(value or ""), quote=True)
 
 
+def _normalize_multiline(value: str) -> str:
+    return "\n".join(line.strip() for line in value.strip().splitlines())
+
+
 def _truncate(value: str, length: int) -> str:
-    normalized = "\n".join(line.strip() for line in value.strip().splitlines())
+    normalized = _normalize_multiline(value)
     if len(normalized) <= length:
         return normalized
     return normalized[: max(length - 1, 0)].rstrip() + "…"
@@ -76,7 +80,7 @@ def build_card_context(
         if _has_meaningful_description(video.description)
         else ""
     )
-    summary = _truncate(video.summary, 700)
+    summary = _normalize_multiline(video.summary)
     comment_avatar_srcs = comment_avatar_srcs or {}
     part_limit = 10
     parts = (
@@ -162,7 +166,9 @@ def build_text_fallback(video: VideoInfo) -> str:
         ),
     ]
     if video.summary:
-        lines.extend([f"AI概要（{video.summary_source}）：", _truncate(video.summary, 700)])
+        lines.extend(
+            [f"AI概要（{video.summary_source}）：", _normalize_multiline(video.summary)]
+        )
     elif _has_meaningful_description(video.description):
         lines.extend(["简介：", _truncate(video.description, 360)])
     for comment in video.featured_comments:

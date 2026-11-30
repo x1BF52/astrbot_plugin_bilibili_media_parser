@@ -203,6 +203,23 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(len(subtitle_calls), 1)
         self.assertEqual(self.plugin.context.llm_calls, 1)
 
+    def test_summary_is_not_hard_truncated_when_exceeding_max_chars(self):
+        plugin = make_plugin(enable_ai_summary=True, summary_max_chars=80)
+        long_summary = "这是一段超过八十个字的完整视频总结。" * 10
+
+        async def fake_llm(**_kwargs):
+            return type("_Response", (), {"completion_text": long_summary})()
+
+        async def fake_subtitle(_video, **_kwargs):
+            return "可用的字幕文本"
+
+        plugin.context.llm_generate = fake_llm
+        plugin._client.fetch_public_subtitle = fake_subtitle
+        video = MODELS.video_from_view_data(VIEW_DATA)
+        result = asyncio.run(plugin._with_optional_summary(FakeEvent(), video))
+        self.assertEqual(result.summary, long_summary)
+        self.assertFalse(result.summary.endswith("…"))
+
     def test_empty_subtitle_is_not_poisoning_summary_cache(self):
         calls = 0
 
