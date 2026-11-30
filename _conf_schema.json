@@ -153,6 +153,30 @@
     "hint": "推荐 12，可填 1-168。每隔指定小时检查一次是否需要刷新 Cookie。",
     "default": 12
   },
+  "enable_up_monitor": {
+    "type": "bool",
+    "description": "【UP监控】开启 UP 主视频监控",
+    "hint": "推荐开启。使用“UP监控 订阅 <UID>”后，当该 UP 主发布新视频时会自动总结并推送到对应会话（必定附带视频链接）；没有订阅任何 UP 主时不会产生后台请求。",
+    "default": true
+  },
+  "up_monitor_keyword": {
+    "type": "string",
+    "description": "【UP监控】UP 主监控命令",
+    "hint": "命令示例：UP监控 订阅 946974、UP监控 取消 946974、UP监控 列表、UP监控 清空；留空关闭该命令。",
+    "default": "UP监控"
+  },
+  "up_monitor_admin_only": {
+    "type": "bool",
+    "description": "【UP监控】仅管理员可操作订阅命令",
+    "hint": "默认关闭。群聊中若不想让普通群成员增删 UP 主监控，可开启此项。",
+    "default": false
+  },
+  "up_monitor_interval_seconds": {
+    "type": "int",
+    "description": "【UP监控/高级】轮询检查间隔（秒）",
+    "hint": "推荐 180（3 分钟），可填 60-3600。间隔越短越及时，但请求 B 站接口越频繁。",
+    "default": 180
+  },
   "featured_comment_candidates": {
     "type": "int",
     "description": "【评论】热门评论候选数",

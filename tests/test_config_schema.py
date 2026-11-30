@@ -79,6 +79,10 @@ class ConfigSchemaTests(unittest.TestCase):
             "bilibili_auth_keyword": "B站登录",
             "enable_cookie_auto_refresh": True,
             "cookie_refresh_interval_hours": 12,
+            "enable_up_monitor": True,
+            "up_monitor_keyword": "UP监控",
+            "up_monitor_admin_only": False,
+            "up_monitor_interval_seconds": 180,
         }
         for key, default in required.items():
             self.assertIn(key, schema, f"缺少配置项 {key}")

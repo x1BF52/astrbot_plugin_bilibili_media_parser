@@ -31,7 +31,11 @@ from .bilibili_parser.auth import (
     render_qrcode_png,
 )
 from .bilibili_parser.cache import AsyncTTLCache
-from .bilibili_parser.commands import parse_auth_command, parse_summary_command
+from .bilibili_parser.commands import (
+    parse_auth_command,
+    parse_summary_command,
+    parse_up_monitor_command,
+)
 from .bilibili_parser.duplicate_guard import DuplicateGuard
 from .bilibili_parser.extractor import (
     VideoReference,
@@ -44,6 +48,11 @@ from .bilibili_parser.renderer import (
     build_card_context,
     build_text_fallback,
     make_qr_data_uri,
+)
+from .bilibili_parser.up_monitor import (
+    UpSubscriptionStore,
+    UpVideoBrief,
+    save_store_atomic,
 )
 
 _CARD_RENDER_OPTIONS: dict[str, Any] = {
@@ -85,9 +94,15 @@ class BilibiliParserPlugin(Star):
         self._apply_effective_credentials()
         self._cookie_refresh_task: asyncio.Task | None = None
         self._qr_login_task: asyncio.Task | None = None
+        self._up_store: UpSubscriptionStore | None = None
+        self._up_store_file: Path | None = None
+        self._up_monitor_lock = asyncio.Lock()
+        self._up_monitor_task: asyncio.Task | None = None
+        self._up_notify_failures: dict[tuple[int, str], int] = {}
 
         try:
             self._ensure_cookie_refresh_started()
+            self._ensure_up_monitor_started()
         except RuntimeError:
             logger.info("B站视频总结：事件循环尚未就绪，稍后由消息入口启动后台任务")
 
@@ -96,6 +111,7 @@ class BilibiliParserPlugin(Star):
         if self._is_self_message(event):
             return
         self._ensure_cookie_refresh_started()
+        self._ensure_up_monitor_started()
 
         handled = False
         try:
@@ -105,6 +121,13 @@ class BilibiliParserPlugin(Star):
             if summary_target is not None:
                 handled = True
                 async for result in self._handle_manual_summary(event, summary_target):
+                    yield result
+                return
+
+            up_command = self._parse_up_monitor_command(message_text)
+            if up_command is not None:
+                handled = True
+                async for result in self._handle_up_monitor_command(event, up_command):
                     yield result
                 return
 
@@ -497,6 +520,355 @@ class BilibiliParserPlugin(Star):
             logger.exception("B站登录：推送登录结果通知失败")
 
     # ------------------------------------------------------------------
+    # UP 主新视频监控与自动总结推送
+    # ------------------------------------------------------------------
+
+    def _up_monitor_enabled(self) -> bool:
+        return bool(self.config.get("enable_up_monitor", True))
+
+    def _up_monitor_keyword(self) -> str:
+        return self._config_str("up_monitor_keyword", "UP监控").strip()
+
+    def _parse_up_monitor_command(
+        self, message: str
+    ) -> tuple[str, int | None] | None:
+        return parse_up_monitor_command(message, self._up_monitor_keyword())
+
+    def _up_store_path(self) -> Path:
+        if self._up_store_file is None:
+            data_dir = StarTools.get_data_dir("astrbot_plugin_bilibili_media_parser")
+            self._up_store_file = Path(data_dir) / "up_subscriptions.json"
+        return self._up_store_file
+
+    def _load_up_store_sync(self) -> UpSubscriptionStore:
+        if self._up_store is None:
+            try:
+                raw = self._up_store_path().read_text(encoding="utf-8")
+            except OSError:
+                raw = None
+            self._up_store = UpSubscriptionStore.from_json(raw)
+        return self._up_store
+
+    async def _get_up_store(self) -> UpSubscriptionStore:
+        async with self._up_monitor_lock:
+            return self._load_up_store_sync()
+
+    async def _save_up_store(self) -> None:
+        async with self._up_monitor_lock:
+            if self._up_store is None:
+                return
+            try:
+                save_store_atomic(self._up_store_path(), self._up_store)
+            except OSError:
+                logger.exception("B站UP监控：保存订阅列表失败")
+
+    def _ensure_up_monitor_started(self) -> None:
+        if not self._up_monitor_enabled():
+            return
+        store = self._load_up_store_sync()
+        if not store.uids():
+            return
+        if self._up_monitor_task is not None and not self._up_monitor_task.done():
+            return
+        self._up_monitor_task = asyncio.create_task(self._up_monitor_loop())
+
+    async def _up_monitor_loop(self) -> None:
+        interval = self._config_int("up_monitor_interval_seconds", 180, 60, 3600)
+        await asyncio.sleep(min(interval, 20))
+        while True:
+            if not self._up_monitor_enabled():
+                logger.info("B站UP监控：开关已关闭，停止轮询任务")
+                return
+            store = await self._get_up_store()
+            if not store.uids():
+                return
+            try:
+                await self._poll_up_uploads_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("B站UP监控：轮询异常")
+            await asyncio.sleep(
+                self._config_int("up_monitor_interval_seconds", 180, 60, 3600)
+            )
+
+    async def _poll_up_uploads_once(self) -> None:
+        store = await self._get_up_store()
+        uids = store.uids()
+        if not uids:
+            return
+        semaphore = asyncio.Semaphore(3)
+
+        async def fetch_one(uid: int):
+            async with semaphore:
+                return await self._client.fetch_up_latest_videos(uid, limit=5)
+
+        results = await asyncio.gather(
+            *(fetch_one(uid) for uid in uids),
+            return_exceptions=True,
+        )
+        store_dirty = False
+        for uid, result in zip(uids, results):
+            if isinstance(result, BaseException):
+                logger.warning("B站UP监控：查询 UID %s 投稿列表失败：%s", uid, result)
+                continue
+            had_baseline = store.has_baseline(uid)
+            new_videos = store.detect_new_videos(uid, result)
+            if not had_baseline and result:
+                store_dirty = True
+                continue
+            if not new_videos:
+                continue
+            # 单次最多推送最新的 3 条，防止异常情况刷屏。
+            for brief in new_videos[-3:]:
+                await self._notify_up_new_video(store, uid, brief)
+            store.record_videos(uid, result)
+            store_dirty = True
+
+        if store_dirty:
+            await self._save_up_store()
+
+    async def _notify_up_new_video(
+        self, store: UpSubscriptionStore, uid: int, brief: UpVideoBrief
+    ) -> None:
+        umos = store.umos_for(uid)
+        if not umos:
+            return
+        try:
+            video = await self._get_video_info(ResolvedVideo("bvid", brief.bvid))
+        except BilibiliApiError as exc:
+            logger.warning("B站UP监控：获取新视频 %s 详情失败：%s", brief.bvid, exc)
+            return
+        if video.owner_name:
+            store.set_up_name(uid, video.owner_name)
+
+        commented_video = await self._with_featured_comments(video)
+        use_image_card = self.config.get("render_mode", "image_card") != "text"
+        header = f"【UP主更新】{video.owner_name or f'UID {uid}'} 发布了新视频：{video.title}"
+
+        for umo in umos:
+            summarized_video = await self._with_optional_summary(
+                umo, video, force=True
+            )
+            full_video = replace(
+                video,
+                summary=summarized_video.summary,
+                summary_source=summarized_video.summary_source,
+                featured_comments=commented_video.featured_comments,
+            )
+            chain: MessageChain
+            if use_image_card:
+                try:
+                    image_path = await self._render_card(full_video, 1)
+                except Exception:
+                    logger.exception("B站UP监控：长图渲染失败，改发文本总结")
+                    chain = MessageChain(
+                        [
+                            Comp.Plain(
+                                f"{header}\n{build_text_fallback(full_video)}\n"
+                                f"视频链接：{full_video.canonical_url}"
+                            )
+                        ]
+                    )
+                else:
+                    summary_line = (
+                        f"\nAI总结（{full_video.summary_source}）：\n{full_video.summary}"
+                        if full_video.summary
+                        else ""
+                    )
+                    chain = MessageChain(
+                        [
+                            Comp.Image.fromFileSystem(image_path),
+                            Comp.Plain(
+                                f"{header}{summary_line}\n视频链接：{full_video.canonical_url}"
+                            ),
+                        ]
+                    )
+            else:
+                chain = MessageChain(
+                    [
+                        Comp.Plain(
+                            f"{header}\n{build_text_fallback(full_video)}\n"
+                            f"视频链接：{full_video.canonical_url}"
+                        )
+                    ]
+                )
+            await self._push_up_notice(store, uid, umo, chain)
+
+    async def _push_up_notice(
+        self, store: UpSubscriptionStore, uid: int, umo: str, chain: MessageChain
+    ) -> None:
+        try:
+            await self.context.send_message(umo, chain)
+            self._up_notify_failures.pop((uid, umo), None)
+        except Exception:
+            failures = self._up_notify_failures.get((uid, umo), 0) + 1
+            self._up_notify_failures[(uid, umo)] = failures
+            logger.warning(
+                "B站UP监控：向会话 %s 推送 UID %s 更新失败（第 %d 次）",
+                umo,
+                uid,
+                failures,
+            )
+            if failures >= 3:
+                store.remove(uid, umo)
+                self._up_notify_failures.pop((uid, umo), None)
+                await self._save_up_store()
+                logger.warning(
+                    "B站UP监控：会话 %s 连续 3 次推送失败，已自动取消 UID %s 的监控",
+                    umo,
+                    uid,
+                )
+
+    async def _handle_up_monitor_command(
+        self, event: AstrMessageEvent, command: tuple[str, int | None]
+    ) -> AsyncGenerator:
+        if bool(self.config.get("up_monitor_admin_only", False)) and not self._is_admin(
+            event
+        ):
+            delivered = await self._deliver_plain(
+                event, "仅管理员可操作 UP 主监控命令。"
+            )
+            if delivered is not None:
+                yield delivered
+            return
+
+        action, uid = command
+        keyword = self._up_monitor_keyword()
+        if action == "help":
+            help_text = (
+                "UP 主视频监控命令（使用 UID 识别）：\n"
+                f"• {keyword} 订阅 <UID> — 监控该 UP 主，发新视频时自动总结并发送（含视频链接）\n"
+                f"• {keyword} 取消 <UID> — 取消本会话对该 UP 主的监控\n"
+                f"• {keyword} 列表 — 查看本会话当前监控的 UP 主\n"
+                f"• {keyword} 清空 — 取消本会话全部 UP 主监控"
+            )
+            delivered = await self._deliver_plain(event, help_text)
+            if delivered is not None:
+                yield delivered
+            return
+
+        umo = event.unified_msg_origin
+        store = await self._get_up_store()
+        if action == "list":
+            uids = [item_uid for item_uid, target in store.items() if target == umo]
+            if not uids:
+                delivered = await self._deliver_plain(
+                    event, "本会话还没有监控任何 UP 主。"
+                )
+                if delivered is not None:
+                    yield delivered
+                return
+            lines = [f"本会话已监控 {len(uids)} 位 UP 主："]
+            for item_uid in uids:
+                name = store.up_name(item_uid)
+                label = f"{name} (UID: {item_uid})" if name else f"UID: {item_uid}"
+                lines.append(f"• {label}")
+            lines.append(f"取消监控：{keyword} 取消 <UID>；全部取消：{keyword} 清空")
+            delivered = await self._deliver_plain(event, "\n".join(lines))
+            if delivered is not None:
+                yield delivered
+            return
+
+        if action == "clear":
+            count = store.remove_umo(umo)
+            for item_uid, target in list(self._up_notify_failures):
+                if target == umo:
+                    self._up_notify_failures.pop((item_uid, target), None)
+            await self._save_up_store()
+            msg = (
+                f"已取消本会话的 {count} 个 UP 主监控。"
+                if count
+                else "本会话没有可取消的 UP 主监控。"
+            )
+            delivered = await self._deliver_plain(event, msg)
+            if delivered is not None:
+                yield delivered
+            return
+
+        if action == "subscribe":
+            if not self._up_monitor_enabled():
+                delivered = await self._deliver_plain(
+                    event, "UP 主监控功能未开启，请先在插件后台打开 enable_up_monitor。"
+                )
+                if delivered is not None:
+                    yield delivered
+                return
+            assert uid is not None
+            name_res, videos_res = await asyncio.gather(
+                self._client.fetch_up_name(uid),
+                self._client.fetch_up_latest_videos(uid, limit=5),
+                return_exceptions=True,
+            )
+            if isinstance(name_res, BilibiliApiError):
+                delivered = await self._deliver_plain(
+                    event, f"查询 UP 主失败：{name_res}"
+                )
+                if delivered is not None:
+                    yield delivered
+                return
+            if isinstance(name_res, BaseException):
+                logger.warning("B站UP监控：查询 UP 主 %s 失败：%s", uid, name_res)
+                delivered = await self._deliver_plain(
+                    event, f"查询 UP 主失败：{name_res}"
+                )
+                if delivered is not None:
+                    yield delivered
+                return
+            up_name = str(name_res)
+            if isinstance(videos_res, BaseException):
+                logger.warning(
+                    "B站UP监控：初始化 UID %s 最新视频基线失败：%s",
+                    uid,
+                    videos_res,
+                )
+                initial_videos: list[UpVideoBrief] = []
+            else:
+                initial_videos = list(videos_res)
+
+            changed, msg = store.add(
+                uid,
+                umo,
+                up_name=up_name,
+                initial_videos=initial_videos,
+            )
+            if not changed:
+                delivered = await self._deliver_plain(event, msg)
+                if delivered is not None:
+                    yield delivered
+                return
+            self._up_notify_failures.pop((uid, umo), None)
+            await self._save_up_store()
+            self._ensure_up_monitor_started()
+            latest_hint = (
+                f"\n当前最新视频：《{initial_videos[0].title}》({initial_videos[0].bvid})"
+                if initial_videos
+                else ""
+            )
+            delivered = await self._deliver_plain(
+                event,
+                f"已开始监控 UP 主「{up_name}」(UID: {uid})，"
+                f"发布新视频时将自动总结并发送（含视频链接）。{latest_hint}",
+            )
+            if delivered is not None:
+                yield delivered
+            return
+
+        # action == "unsubscribe"
+        assert uid is not None
+        up_name = store.up_name(uid)
+        changed, msg = store.remove(uid, umo)
+        if changed:
+            self._up_notify_failures.pop((uid, umo), None)
+            await self._save_up_store()
+            label = f"「{up_name}」(UID: {uid})" if up_name else f"UID {uid}"
+            delivered = await self._deliver_plain(event, f"已取消对 {label} 的监控。")
+        else:
+            delivered = await self._deliver_plain(event, msg)
+        if delivered is not None:
+            yield delivered
+
+    # ------------------------------------------------------------------
     # 视频解析与 AI 总结
     # ------------------------------------------------------------------
 
@@ -654,11 +1026,20 @@ class BilibiliParserPlugin(Star):
         )
 
     async def _with_optional_summary(
-        self, event: AstrMessageEvent, video: VideoInfo, *, force: bool = False
+        self,
+        event_or_umo: AstrMessageEvent | str,
+        video: VideoInfo,
+        *,
+        force: bool = False,
     ) -> VideoInfo:
         if not force and not bool(self.config.get("enable_ai_summary", True)):
             return video
 
+        umo = (
+            event_or_umo
+            if isinstance(event_or_umo, str)
+            else event_or_umo.unified_msg_origin
+        )
         ttl = self._config_int("summary_cache_seconds", 86400, 0, 604800)
 
         async def compute() -> tuple[str, str]:
@@ -687,7 +1068,7 @@ class BilibiliParserPlugin(Star):
 
             material = subtitle or video.description or video.title
             summary = await self._request_ai_summary(
-                event,
+                umo,
                 title=video.title,
                 category=video.category,
                 description=video.description,
@@ -710,7 +1091,7 @@ class BilibiliParserPlugin(Star):
 
     async def _request_ai_summary(
         self,
-        event: AstrMessageEvent,
+        event_or_umo: AstrMessageEvent | str,
         *,
         title: str,
         category: str,
@@ -719,6 +1100,11 @@ class BilibiliParserPlugin(Star):
         source: str,
     ) -> str:
         """Call the configured LLM once for a summary; empty string on failure."""
+        umo = (
+            event_or_umo
+            if isinstance(event_or_umo, str)
+            else event_or_umo.unified_msg_origin
+        )
         summary_limit = self._config_int("summary_max_chars", 320, 80, 1200)
         material_limit = self._config_int(
             "subtitle_max_chars", 12000, 1000, 50000
@@ -730,7 +1116,7 @@ class BilibiliParserPlugin(Star):
         try:
             if not provider_id:
                 provider_id = await self.context.get_current_chat_provider_id(
-                    umo=event.unified_msg_origin
+                    umo=umo
                 )
         except Exception:
             logger.exception("B站视频总结：读取当前会话模型商失败，跳过 AI 总结")
@@ -1069,7 +1455,11 @@ class BilibiliParserPlugin(Star):
                 *self._card_render_inflight.values(), return_exceptions=True
             )
         self._card_render_inflight.clear()
-        for task_attr in ("_cookie_refresh_task", "_qr_login_task"):
+        for task_attr in (
+            "_cookie_refresh_task",
+            "_qr_login_task",
+            "_up_monitor_task",
+        ):
             bg_task = getattr(self, task_attr)
             if bg_task is not None:
                 bg_task.cancel()

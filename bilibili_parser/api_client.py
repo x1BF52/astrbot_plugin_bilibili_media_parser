@@ -29,6 +29,7 @@ from .models import (
     VideoInfo,
     video_from_view_data,
 )
+from .up_monitor import UpVideoBrief
 from .wbi import mixin_key_from_urls, sign_wbi_params
 
 API_BASE = "https://api.bilibili.com"
@@ -448,6 +449,113 @@ class BilibiliApiClient:
             return video_from_view_data(payload)
         except ValueError as exc:
             raise BilibiliApiError(str(exc)) from exc
+
+    async def fetch_up_name(self, uid: int) -> str:
+        """Fetch an UP owner's nickname by numeric UID."""
+        if uid <= 0:
+            raise BilibiliApiError("UP 主 UID 无效")
+        await self._ensure_buvid()
+        payload = await self._get_api_json("/x/web-interface/card", {"mid": uid})
+        card = payload.get("card") if isinstance(payload, dict) else None
+        name = str(card.get("name") or "").strip() if isinstance(card, dict) else ""
+        if not name:
+            raise BilibiliApiError(f"未找到 UID 为 {uid} 的 UP 主信息")
+        return name
+
+    async def fetch_up_latest_videos(
+        self, uid: int, *, limit: int = 5
+    ) -> list[UpVideoBrief]:
+        """Fetch an UP owner's latest uploaded videos sorted newest-first.
+
+        Prefers WBI-signed /x/space/wbi/arc/search and falls back to
+        /x/polymer/web-dynamic/v1/feed/space (DYNAMIC_TYPE_AV) on risk-control
+        or signature failures.
+        """
+        if uid <= 0:
+            raise BilibiliApiError("UP 主 UID 无效")
+        await self._ensure_buvid()
+        size = max(1, min(int(limit), 20))
+
+        last_error: BilibiliApiError | None = None
+        mixin_key = await self._get_wbi_mixin_key()
+        if mixin_key:
+            try:
+                signed = sign_wbi_params(
+                    {
+                        "mid": uid,
+                        "ps": size,
+                        "pn": 1,
+                        "order": "pubdate",
+                    },
+                    mixin_key,
+                )
+                payload = await self._get_api_json("/x/space/wbi/arc/search", signed)
+                videos = self._parse_arc_search_videos(payload)
+                return videos[:size]
+            except BilibiliApiError as exc:
+                last_error = exc
+
+        try:
+            payload = await self._get_api_json(
+                "/x/polymer/web-dynamic/v1/feed/space",
+                {"host_mid": uid, "features": "itemOpusStyle"},
+            )
+            videos = self._parse_dynamic_space_videos(payload)
+            return videos[:size]
+        except BilibiliApiError as exc:
+            if last_error is not None:
+                raise last_error
+            raise exc
+
+    @staticmethod
+    def _parse_arc_search_videos(payload: dict[str, Any]) -> list[UpVideoBrief]:
+        list_obj = payload.get("list") if isinstance(payload, dict) else None
+        vlist = list_obj.get("vlist") if isinstance(list_obj, dict) else None
+        if not isinstance(vlist, list):
+            return []
+        results: list[UpVideoBrief] = []
+        for item in vlist:
+            if not isinstance(item, dict):
+                continue
+            bvid = str(item.get("bvid") or "").strip()
+            if not re.fullmatch(r"BV[0-9A-Za-z]{10}", bvid):
+                continue
+            title = str(item.get("title") or "").strip()
+            created = BilibiliApiClient._as_int(item.get("created"))
+            results.append(UpVideoBrief(bvid=bvid, title=title, created=created))
+        results.sort(key=lambda item: item.created, reverse=True)
+        return results
+
+    @staticmethod
+    def _parse_dynamic_space_videos(payload: dict[str, Any]) -> list[UpVideoBrief]:
+        items = payload.get("items") if isinstance(payload, dict) else None
+        if not isinstance(items, list):
+            return []
+        results: list[UpVideoBrief] = []
+        for item in items:
+            if not isinstance(item, dict) or item.get("type") != "DYNAMIC_TYPE_AV":
+                continue
+            modules = item.get("modules")
+            if not isinstance(modules, dict):
+                continue
+            dyn = modules.get("module_dynamic")
+            major = dyn.get("major") if isinstance(dyn, dict) else None
+            archive = major.get("archive") if isinstance(major, dict) else None
+            if not isinstance(archive, dict):
+                continue
+            bvid = str(archive.get("bvid") or "").strip()
+            if not re.fullmatch(r"BV[0-9A-Za-z]{10}", bvid):
+                continue
+            title = str(archive.get("title") or "").strip()
+            author = modules.get("module_author")
+            created = (
+                BilibiliApiClient._as_int(author.get("pub_ts"))
+                if isinstance(author, dict)
+                else 0
+            )
+            results.append(UpVideoBrief(bvid=bvid, title=title, created=created))
+        results.sort(key=lambda item: item.created, reverse=True)
+        return results
 
     async def fetch_public_subtitle(
         self,
