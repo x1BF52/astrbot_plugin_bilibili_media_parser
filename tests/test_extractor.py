@@ -59,6 +59,13 @@ class ExtractorTests(unittest.TestCase):
     def test_ignores_unrelated_url_and_non_video_bilibili_links(self):
         for url in (
             "https://example.com/video/BV123",
+            "https://example.com/av123456",
+            "https://qq.ugcimg.cn/v1/BV1xx411c7mD/abc",
+            "https://v.douyin.com/av12345/",
+            "av1",
+            "AV1编码真好用",
+            "av0",
+            "DSV4.1p",
             "https://live.bilibili.com/12345",
             "https://www.bilibili.com/read/cv300010",
             "https://www.bilibili.com/opus/967717348014293017",
@@ -69,6 +76,53 @@ class ExtractorTests(unittest.TestCase):
         ):
             with self.subTest(url=url):
                 self.assertIsNone(extract_video_reference(url))
+
+    def test_ignores_reply_image_and_qq_quote_metadata(self):
+        class _FakeReply:
+            type = "Reply"
+
+            def __init__(self, chain, message_str):
+                self.id = "ROBOT1.0_av12345_BV1xx411c7mD"
+                self.chain = chain
+                self.message_str = message_str
+
+        class _FakeImage:
+            type = "Image"
+
+            def __init__(self, url):
+                self.url = url
+                self.file = url
+
+        class _FakePlain:
+            type = "Plain"
+
+            def __init__(self, text):
+                self.text = text
+
+        class _FakeRawGroupMessage:
+            def __init__(self):
+                self.id = "ROBOT1.0_av99999"
+                self.group_openid = "ABC_av12345"
+                self.msg_elements = [
+                    {
+                        "content": "[卡片消息] 小程序\nsource: 哔哩哔哩\ntitle: 被引用的视频",
+                        "attachments": [{"url": "https://multimedia.nt.qq.com.cn/av12345"}],
+                    }
+                ]
+                self.attachments = [{"url": "https://multimedia.nt.qq.com.cn/BV1xx411c7mD"}]
+
+        reply = _FakeReply(
+            chain=[
+                _FakeImage("https://multimedia.nt.qq.com.cn/av99999"),
+                _FakePlain("B站视频源链接：\nhttps://www.bilibili.com/video/BV1xx411c7mD"),
+            ],
+            message_str="https://b23.tv/AbCd12",
+        )
+        image = _FakeImage("https://multimedia.nt.qq.com.cn/BV1xx411c7mD")
+        plain = _FakePlain("哈哈真的假的")
+        raw = _FakeRawGroupMessage()
+
+        self.assertEqual(extract_video_references([reply, image, plain], raw), [])
 
     def test_non_video_url_detector(self):
         self.assertTrue(is_non_video_bilibili_url("https://live.bilibili.com/12345"))

@@ -780,6 +780,8 @@ class BilibiliApiClient:
         *,
         base: str = API_BASE,
     ) -> dict[str, Any]:
+        if base == API_BASE and not self._buvid3:
+            await self._ensure_buvid()
         data = await self._get_json_url(
             base + path, params=params, include_bilibili_cookie=True
         )

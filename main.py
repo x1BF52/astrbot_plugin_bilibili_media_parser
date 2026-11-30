@@ -42,6 +42,8 @@ from .bilibili_parser.extractor import (
     extract_bilibili_card_title,
     extract_video_reference,
     extract_video_references,
+    is_ignored_component,
+    is_plain_or_card_component,
 )
 from .bilibili_parser.models import VideoInfo
 from .bilibili_parser.renderer import (
@@ -143,19 +145,16 @@ class BilibiliParserPlugin(Star):
             except (AttributeError, TypeError):
                 message_parts = getattr(event.message_obj, "message", [])
             raw_message = getattr(event.message_obj, "raw_message", None)
-            references = extract_video_references(
+            extraction_payloads = self._build_extraction_payloads(
                 message_text,
                 message_parts,
                 raw_message,
             )
+            references = extract_video_references(*extraction_payloads)
             if not references and bool(
                 self.config.get("enable_qq_card_title_search", True)
             ):
-                card_title = extract_bilibili_card_title(
-                    message_text,
-                    message_parts,
-                    raw_message,
-                )
+                card_title = extract_bilibili_card_title(*extraction_payloads)
                 if card_title:
                     references = [
                         VideoReference(
@@ -204,6 +203,36 @@ class BilibiliParserPlugin(Star):
         finally:
             if handled:
                 event.stop_event()
+
+    @staticmethod
+    def _build_extraction_payloads(
+        message_text: str,
+        message_parts: Any,
+        raw_message: Any,
+    ) -> list[Any]:
+        """Collect only current-message user content, excluding quoted Reply/media payloads."""
+        payloads: list[Any] = []
+        filtered_parts: list[Any] = []
+        has_plain_or_card_part = False
+        if isinstance(message_parts, (list, tuple)):
+            for part in message_parts:
+                if is_ignored_component(part):
+                    continue
+                filtered_parts.append(part)
+                if is_plain_or_card_component(part):
+                    has_plain_or_card_part = True
+
+        # 当消息链中已有 Plain/Json/Share 等组件时，优先使用组件内容，
+        # 避免部分前置插件（如表情转文字）把 str(Reply) 拼回 event.message_str 造成污染。
+        if not has_plain_or_card_part and message_text:
+            payloads.append(message_text)
+        if filtered_parts:
+            payloads.extend(filtered_parts)
+        if raw_message is not None and (
+            not has_plain_or_card_part or isinstance(raw_message, dict)
+        ):
+            payloads.append(raw_message)
+        return payloads
 
     def _bypass_reply_pipeline(self) -> bool:
         return bool(self.config.get("bypass_astrbot_reply", False))
@@ -920,6 +949,8 @@ class BilibiliParserPlugin(Star):
             reserved_video_id = resolved.canonical_id
 
             video = await self._get_video_info(resolved)
+            if state is not None:
+                state["handled"] = True
             page = max(min(int(reference.page or 1), video.page_count), 1)
             use_image_card = self.config.get("render_mode", "image_card") != "text"
 
@@ -967,6 +998,16 @@ class BilibiliParserPlugin(Star):
                 await self._duplicate_guard.forget(
                     reserved_scope, reserved_video_id
                 )
+            # 裸 av 号（非链接）在日常聊天中偶发误匹配时若接口返回 -400/-404，静默放行避免打扰。
+            if reference.kind == "aid" and any(
+                code in str(exc) for code in ("-400", "-404")
+            ):
+                logger.info("B站视频解析：裸 av 号 %s 未找到有效视频，已忽略：%s", reference.value, exc)
+                if state is not None:
+                    state["handled"] = False
+                return
+            if state is not None:
+                state["handled"] = True
             logger.warning(f"B站视频解析失败：{exc}")
             if bool(self.config.get("show_error_message", True)):
                 delivered = await self._deliver_plain(event, f"B站视频解析失败：{exc}")

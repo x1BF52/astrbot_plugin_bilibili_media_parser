@@ -295,6 +295,129 @@ class MessageHandlingTests(unittest.TestCase):
         self.assertFalse(event.stopped)
         self.assertEqual(results, [])
 
+    def test_quoting_bilibili_card_link_or_bot_image_does_not_trigger(self):
+        from test_qq_card import QQ_OFFICIAL_BILI_CARD
+
+        class _ReplyComp:
+            type = "Reply"
+
+            def __init__(self, chain, message_str=""):
+                self.id = "REFIDX_av12345"
+                self.chain = chain
+                self.message_str = message_str
+
+        class _ImageComp:
+            type = "Image"
+
+            def __init__(self, url):
+                self.url = url
+
+        class _PlainComp:
+            type = "Plain"
+
+            def __init__(self, text):
+                self.text = text
+
+        class _RawQQMsg:
+            def __init__(self, quoted_content):
+                self.id = "ROBOT1.0_av12345"
+                self.msg_elements = [{"content": quoted_content}]
+                self.raw_data = {"id": "ROBOT1.0_BV1xx411c7mD", "content": "哈哈"}
+
+        # Case 1: quoting a QQ mini-program Bilibili card (even if message_str got polluted by str(Reply))
+        # Case 2: quoting a Bilibili link
+        # Case 3: quoting a bot-sent image + video URL
+        cases = [
+            (
+                "type=<ComponentType.Reply: 'Reply'> message_str='[卡片消息] 小程序\\nsource: 哔哩哔哩\\ntitle: 某视频' [表情:捂脸]",
+                [_ReplyComp([_PlainComp(QQ_OFFICIAL_BILI_CARD)], QQ_OFFICIAL_BILI_CARD), _PlainComp("[表情:捂脸]")],
+                _RawQQMsg(QQ_OFFICIAL_BILI_CARD),
+            ),
+            (
+                "看看",
+                [_ReplyComp([_PlainComp("https://b23.tv/1M9cbZX")], "https://b23.tv/1M9cbZX"), _PlainComp("看看")],
+                _RawQQMsg("https://b23.tv/1M9cbZX"),
+            ),
+            (
+                "笑死",
+                [
+                    _ReplyComp(
+                        [
+                            _ImageComp("https://multimedia.nt.qq.com.cn/BV1xx411c7mD"),
+                            _PlainComp("【UP主更新】某某 发布了新视频\n视频链接：https://www.bilibili.com/video/BV1xx411c7mD"),
+                        ]
+                    ),
+                    _PlainComp("笑死"),
+                ],
+                _RawQQMsg("【UP主更新】视频链接：https://www.bilibili.com/video/BV1xx411c7mD"),
+            ),
+        ]
+
+        for msg_text, parts, raw in cases:
+            with self.subTest(msg_text=msg_text):
+                async def run():
+                    plugin = make_plugin(enable_qq_card_title_search=True)
+                    event = FakeEvent(msg_text)
+                    event.get_messages = lambda: parts
+                    event.message_obj = type("Obj", (), {"raw_message": raw, "message": parts})()
+                    res = [r async for r in plugin.on_message(event)]
+                    await plugin.terminate()
+                    return event, res
+
+                event, res = asyncio.run(run())
+                self.assertFalse(event.stopped)
+                self.assertEqual(res, [])
+
+    def test_quoting_other_message_still_parses_new_link_in_current_text(self):
+        class _ReplyComp:
+            type = "Reply"
+
+            def __init__(self, text):
+                self.chain = [_PlainComp(text)]
+                self.message_str = text
+
+        class _PlainComp:
+            type = "Plain"
+
+            def __init__(self, text):
+                self.text = text
+
+        async def run():
+            plugin = make_plugin(render_mode="text", duplicate_window_seconds=0)
+
+            async def fake_fetch(_resolved):
+                return MODELS.video_from_view_data(VIEW_DATA)
+
+            plugin._client.fetch_video_info = fake_fetch
+            parts = [_ReplyComp("普通聊天"), _PlainComp("看这个 BV1xx411c7mD")]
+            event = FakeEvent("看这个 BV1xx411c7mD")
+            event.get_messages = lambda: parts
+            event.message_obj = type("Obj", (), {"raw_message": None, "message": parts})()
+            res = [r async for r in plugin.on_message(event)]
+            await plugin.terminate()
+            return event, res
+
+        event, res = asyncio.run(run())
+        self.assertTrue(event.stopped)
+        self.assertEqual(len(res), 1)
+
+    def test_bare_invalid_aid_error_is_ignored_silently(self):
+        async def run():
+            plugin = make_plugin(show_error_message=True, duplicate_window_seconds=0)
+
+            async def fake_fetch(_resolved):
+                raise PLUGIN.BilibiliApiError("B 站接口错误 -400：请求错误")
+
+            plugin._client.fetch_video_info = fake_fetch
+            event = FakeEvent("这台设备用的是 av12 协议")
+            res = [r async for r in plugin.on_message(event)]
+            await plugin.terminate()
+            return event, res
+
+        event, res = asyncio.run(run())
+        self.assertFalse(event.stopped)
+        self.assertEqual(res, [])
+
     def test_extra_links_are_reported_instead_of_dropped_silently(self):
         plugin = make_plugin(max_links_per_message=1)
 
